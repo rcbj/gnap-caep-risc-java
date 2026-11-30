@@ -73,6 +73,19 @@ public final class EmbeddedPep {
      * that its key is not the client instance key. Sends nothing;
      * {@link GnapClient#create} starts it.
      */
+    /**
+     * Starts a built PEP: registration, and in local mode the first pull. An
+     * unreachable service is retried on the PEP's own thread.
+     */
+    static void start(Pep pep) {
+        try {
+            pep.start();
+        } catch (Exception err) {
+            String detail = err instanceof PepException failed ? failed.detail() : err.getMessage();
+            throw new GnapError("config", detail == null || detail.isBlank() ? "the PEP did not start" : detail, err);
+        }
+    }
+
     static Pep build(Map<String, Object> section, String grantEndpoint, String application, boolean signals,
                       String tlsCa, Path baseDir, Keys.ClientKey clientKey) {
         if (section == null) throw new GnapError("config", "pep must be an object");
