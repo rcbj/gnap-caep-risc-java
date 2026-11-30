@@ -10,6 +10,9 @@ import com.iyasec.gnap.Json;
 import com.iyasec.gnap.Subject;
 import com.iyasec.pep.Access;
 import com.iyasec.pep.Decision;
+import com.iyasec.pep.Mode;
+import com.iyasec.pep.Pep;
+import com.iyasec.pep.Status;
 import com.iyasec.gnap.ssf.Events;
 import com.iyasec.gnap.ssf.SessionIndex;
 import com.iyasec.gnap.ssf.SignalsReceiver;
@@ -38,7 +41,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 /**
  * A small GNAP sign-in demo. PORT is the bind port. Loopback finish URLs follow it.
  * PUBLIC_URL or --public-url replaces the origin and keeps the path.
- * GET /live-status is the sign-in and the Shared Signals events. It has no tokens.
+ * GET /live-status is the sign-in, the Shared Signals events, and the embedded PEP's
+ * status. It has no tokens. GET /pep-status is that PEP status for a signed-in browser.
  */
 public final class Demo {
     private static final Path HERE = Path.of("demo");
@@ -99,6 +103,14 @@ public final class Demo {
             sendFile(exchange, HERE.resolve("public/app.js"), "text/javascript; charset=utf-8");
             return;
         }
+        if ("/menu.js".equals(path)) {
+            sendFile(exchange, HERE.resolve("public/menu.js"), "text/javascript; charset=utf-8");
+            return;
+        }
+        if ("/pep-status".equals(path) && "GET".equals(method)) {
+            pepStatus(exchange);
+            return;
+        }
         if ("/".equals(path) && "GET".equals(method)) {
             home(exchange, config, port, publicUrl, given);
             return;
@@ -140,12 +152,12 @@ public final class Demo {
                 ? "<p><a href=\"/attribute-protected\">Attribute-protected</a> <a href=\"/orders/42\">Order 42</a></p>"
                 : "";
         if (session != null && session.person != null) {
-            String who = session.person.email != null ? session.person.email : session.person.name != null ? session.person.name : session.person.sub;
-            write(exchange, 200, page("Signed in", "<h1>Signed in</h1><p>" + esc(who) + "</p>" + pages + "<form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>").getBytes(StandardCharsets.UTF_8), "text/html; charset=utf-8", null);
+            String who = displayName(session.person);
+            write(exchange, 200, page("Signed in", "<h1>Signed in as " + esc(who) + "</h1>" + pages + "<form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>", session).getBytes(StandardCharsets.UTF_8), "text/html; charset=utf-8", null);
             return;
         }
         String problem = client == null ? "<p>The GNAP client is not configured yet: " + esc(gnapError == null ? "the key could not be read" : gnapError) + ". Generate the key at the privateKey path, then run scripts/configure_iya_sts.py.</p>" : "";
-        String link = client == null ? "" : "<p><a class=\"button\" href=\"/login\">Sign in with GNAP</a></p>";
+        String link = client == null ? "" : "<p class=\"buttons\"><a class=\"button primary\" href=\"/login\">Sign in with GNAP</a></p>";
         write(exchange, 200, page("GNAP demo", "<h1>GNAP CAEP RISC demo</h1>" + problem + link + pages).getBytes(StandardCharsets.UTF_8), "text/html; charset=utf-8", null);
     }
 
@@ -154,7 +166,7 @@ public final class Demo {
         boolean signedIn = session != null && session.person != null;
         String subject = null;
         if (signedIn) {
-            subject = firstNonBlank(session.person.preferredUsername, session.person.email, session.person.name, session.person.sub);
+            subject = displayName(session.person);
             if (subject.isEmpty()) subject = null;
         }
         Map<String, Object> body = new LinkedHashMap<>();
@@ -162,6 +174,8 @@ public final class Demo {
         body.put("subject", subject);
         body.put("receiver", receiverState);
         body.put("events", List.copyOf(LIVE_EVENTS));
+        // The embedded PEP's status holds no secret. syncToken is a policy version.
+        if (gnap != null && gnap.pep() != null) body.put("pep", pepSummary(gnap.pep()));
         write(exchange, 200, Json.dumps(body).getBytes(StandardCharsets.UTF_8), "application/json", null);
     }
 
@@ -179,9 +193,87 @@ public final class Demo {
         SESSIONS.clear();
     }
 
-    private static String firstNonBlank(String... values) {
-        for (String value : values) if (value != null && !value.isBlank()) return value;
-        return "";
+    /** The account username, else the email, else the subject. The heading and /live-status use this. */
+    private static String displayName(Subject.Person person) {
+        if (person.uid != null && !person.uid.isBlank()) return person.uid;
+        Object claim = person.claims == null ? null : person.claims.get("username");
+        if (claim instanceof String text && !text.isBlank()) return text;
+        if (person.preferredUsername != null && !person.preferredUsername.isBlank()) return person.preferredUsername;
+        if (person.email != null && !person.email.isBlank()) return person.email;
+        return person.sub == null ? "" : person.sub;
+    }
+
+    private static Map<String, Object> pepSummary(Pep pep) {
+        Status status = pep.status();
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("name", status.name);
+        body.put("mode", status.mode == Mode.LOCAL ? "local" : "central");
+        body.put("application", status.application);
+        body.put("registered", status.registered);
+        body.put("running", status.running);
+        body.put("holdsPolicy", status.holdsPolicy);
+        body.put("policyCount", status.policyCount);
+        body.put("syncToken", status.syncToken == null ? "" : status.syncToken);
+        body.put("eventsReceived", status.eventsReceived);
+        body.put("eventStream", status.eventStream == null ? "none" : status.eventStream.asString());
+        body.put("lastError", status.lastError == null ? "" : status.lastError);
+        return body;
+    }
+
+    /** GET /pep-status. A signed-in browser only. Nothing in it is a secret. */
+    private static void pepStatus(HttpExchange exchange) throws Exception {
+        if (session(exchange) == null) {
+            exchange.getResponseHeaders().set("Cache-Control", "no-store");
+            write(exchange, 401, "sign in first".getBytes(StandardCharsets.UTF_8), "text/plain", null);
+            return;
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        Pep pep = gnap == null ? null : gnap.pep();
+        if (pep == null) {
+            body.put("enabled", false);
+            body.put("why", "no pep section is configured");
+        } else {
+            Status status = pep.status();
+            Map<String, Object> policy = new LinkedHashMap<>();
+            policy.put("held", status.holdsPolicy);
+            policy.put("count", status.policyCount);
+            policy.put("syncToken", status.syncToken == null ? "" : status.syncToken);
+            policy.put("catalogueToken", status.catalogueToken == null ? "" : status.catalogueToken);
+            policy.put("eventsReceived", status.eventsReceived);
+            policy.put("eventsIgnored", status.eventsIgnored);
+            body.put("enabled", true);
+            body.put("name", status.name);
+            body.put("mode", status.mode == Mode.LOCAL ? "local" : "central");
+            body.put("application", status.application);
+            body.put("registered", status.registered);
+            body.put("running", status.running);
+            body.put("eventStream", status.eventStream == null ? "none" : status.eventStream.asString());
+            body.put("problems", status.lastError == null ? "" : status.lastError);
+            body.put("policy", policy);
+        }
+        exchange.getResponseHeaders().set("Cache-Control", "no-store");
+        write(exchange, 200, Json.dumps(body).getBytes(StandardCharsets.UTF_8), "application/json", null);
+    }
+
+    private static String siteNav() {
+        boolean pep = gnap != null && gnap.pep() != null;
+        String extra = pep ? "<a href=\"/attribute-protected\">Attribute-protected</a><a href=\"/orders/42\">Order 42</a>" : "";
+        return "<nav class=\"site-nav\" aria-label=\"Demo pages\"><a href=\"/\">Demo home</a>" + extra + "</nav>";
+    }
+
+    private static String userMenu(Session session) {
+        String name = displayName(session.person);
+        String initial = "?";
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (Character.isLetterOrDigit(c)) {
+                initial = String.valueOf(Character.toUpperCase(c));
+                break;
+            }
+        }
+        return "<details class=\"acct-menu\"><summary aria-label=\"Account menu\"><span class=\"avatar\" aria-hidden=\"true\">" + esc(initial) + "</span><span class=\"menu-name\" title=\"" + esc(name) + "\">" + esc(name) + "</span><span class=\"caret\" aria-hidden=\"true\">▾</span></summary>"
+                + "<div class=\"menu\" role=\"menu\"><p class=\"menu-head\">Signed in</p>"
+                + "<form method=\"post\" action=\"/logout\"><button class=\"menu-row\" type=\"submit\" role=\"menuitem\">Sign out " + esc(name) + "</button></form></div></details>";
     }
 
     private static void login(HttpExchange exchange, Path config, int port, String publicUrl, boolean given) throws Exception {
@@ -272,10 +364,20 @@ public final class Demo {
             Decision decision = client.decideGrant(session.grant, Access.of(action, "order", id));
             int status = decision.httpStatus();
             String why = decision.why() == null ? "" : decision.why();
-            String body = status == 200
-                    ? "<h1>Order " + esc(id) + "</h1><p>The PEP permitted <code>" + esc(action) + "</code>.</p>"
-                    : "<h1>Not allowed</h1><p>The PEP refused <code>" + esc(action) + "</code> on order " + esc(id) + ": " + esc(why) + "</p>";
-            noStore(exchange, status, status == 200 ? "Order" : "Forbidden", body);
+            String title;
+            String body;
+            if (decision.isPermit()) {
+                String note = decision.obligations().isEmpty() ? "" : "<p><small>" + decision.obligations().size() + " obligation(s) to discharge.</small></p>";
+                title = "Order";
+                body = "<h1>Order " + esc(id) + "</h1><p>The PEP permitted <code>" + esc(action) + "</code>.</p>" + note;
+            } else if (decision.kind() == Decision.Kind.DENY) {
+                title = "Forbidden";
+                body = "<h1>Not allowed</h1><p>The PEP denied <code>" + esc(action) + "</code> on order " + esc(id) + ": " + esc(why) + "</p>";
+            } else {
+                title = "Forbidden";
+                body = "<h1>No decision</h1><p class=\"problem\">The PEP could not decide: " + esc(why) + "</p>";
+            }
+            noStore(exchange, status, title, body, session);
         } catch (RuntimeException err) {
             Caught.error(err);
             refused(exchange, "The PEP could not decide.");
@@ -293,15 +395,24 @@ public final class Demo {
             refused(exchange, "No decision could be asked for: the GNAP client is not configured.");
             return;
         }
-        String what = "<p><small>The demo application's policy permits <code>read</code> on <code>attribute-protected</code> when your directory attribute <code>attr1</code> is <code>abc123</code>.</small></p>";
+        String what = "<p><small>The demo application's policy permits <code>read</code> on <code>attribute-protected</code> when your directory attribute <code>attr1</code> is <code>abc123</code>. The PEP asked iya-sts's PIP for it: it is not in your grant or its ID token assertion.</small></p>";
         try {
             Decision decision = client.decideGrant(session.grant, Access.of("read", "attribute-protected", "attr1"));
             int status = decision.httpStatus();
             String why = decision.why() == null ? "" : decision.why();
-            String body = status == 200
-                    ? "<h1>Allowed</h1><p>The PEP permitted it.</p>" + what
-                    : "<h1>Not allowed</h1><p>The PEP refused it: " + esc(why) + "</p>" + what;
-            noStore(exchange, status, status == 200 ? "Attribute-protected" : "Forbidden", body);
+            String title;
+            String body;
+            if (decision.isPermit()) {
+                title = "Attribute-protected";
+                body = "<h1>Allowed</h1><p class=\"notice\">The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>" + what;
+            } else if (decision.kind() == Decision.Kind.DENY) {
+                title = "Forbidden";
+                body = "<h1>Not allowed</h1><p class=\"problem\">The PEP denied it: " + esc(why) + "</p>" + what;
+            } else {
+                title = "Forbidden";
+                body = "<h1>No decision</h1><p class=\"problem\">The PEP could not decide: " + esc(why) + "</p>" + what;
+            }
+            noStore(exchange, status, title, body, session);
         } catch (RuntimeException err) {
             Caught.error(err);
             refused(exchange, "The PEP could not decide.");
@@ -317,8 +428,12 @@ public final class Demo {
     }
 
     private static void noStore(HttpExchange exchange, int status, String title, String body) throws Exception {
+        noStore(exchange, status, title, body, null);
+    }
+
+    private static void noStore(HttpExchange exchange, int status, String title, String body, Session session) throws Exception {
         exchange.getResponseHeaders().set("Cache-Control", "no-store");
-        write(exchange, status, page(title, body).getBytes(StandardCharsets.UTF_8), "text/html; charset=utf-8", null);
+        write(exchange, status, page(title, body, session).getBytes(StandardCharsets.UTF_8), "text/html; charset=utf-8", null);
     }
 
     private static void watch(GnapClient.Grant grant, Path config) {
@@ -430,7 +545,15 @@ public final class Demo {
     }
 
     private static String page(String title, String body) {
-        return "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>" + esc(title) + "</title><link rel=\"stylesheet\" href=\"/styles.css\"></head><body><main>" + body + "</main></body></html>";
+        return page(title, body, null);
+    }
+
+    private static String page(String title, String body, Session session) {
+        boolean signedIn = session != null && session.person != null;
+        String nav = signedIn ? siteNav() : "";
+        String menu = signedIn ? userMenu(session) : "";
+        String script = signedIn ? "<script src=\"/menu.js\" defer></script>" : "";
+        return "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>" + esc(title) + "</title><link rel=\"stylesheet\" href=\"/styles.css\"></head><body><header class=\"topbar\"><a href=\"/\">gnap-caep-risc demo</a>" + nav + menu + "</header><main>" + body + "</main><footer>A server-side application signing in with GNAP through gnap-caep-risc.</footer>" + script + "</body></html>";
     }
 
     private static String esc(String value) {
