@@ -61,8 +61,13 @@ public final class SignalsReceiver {
     private final Map<String, Object> errs = new LinkedHashMap<>();
     private final Object gate = new Object();
     private CompletableFuture<Boolean> inflight;
+    /** How long {@link #stop} waits for a poll in flight. */
+    static final long STOP_WAIT_MS = 30_000;
+    /** Orders a poll's report to the PEP against {@link #stop}'s. */
+    private final Object pepGate = new Object();
     private ScheduledExecutorService scheduler;
-    private ScheduledFuture<?> timer;
+    private volatile ScheduledFuture<?> timer;
+    private volatile Thread pollThread;
 
     public SignalsReceiver(String transmitter, BiConsumer<List<String>, Event> onEnd, Map<String, Object> tls,
                            Function<Map<String, Object>, Map<String, String>> headers, Long pollIntervalMs) {
@@ -166,11 +171,34 @@ public final class SignalsReceiver {
         loop();
     }
 
+    /**
+     * Stops polling. A poll already in flight is waited for (up to
+     * {@link #STOP_WAIT_MS}) before the PEP is told the stream is down, as
+     * Rust joins its poll thread first; and a poll that finishes after this
+     * reports nothing, so the PEP is never left believing a stopped stream
+     * carries its events.
+     */
     public void stop() {
-        running = false;
+        ScheduledExecutorService stopping;
+        synchronized (pepGate) {
+            running = false;
+            stopping = scheduler;
+        }
         if (timer != null) timer.cancel(false);
-        if (scheduler != null) scheduler.shutdownNow();
-        notePep(EventStream.DOWN);
+        if (stopping != null) {
+            stopping.shutdownNow();
+            if (Thread.currentThread() != pollThread) {
+                try {
+                    stopping.awaitTermination(STOP_WAIT_MS, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException err) {
+                    Caught.warn(err);
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+        synchronized (pepGate) {
+            notePep(EventStream.DOWN);
+        }
     }
 
     public boolean pollOnce() {
@@ -188,7 +216,10 @@ public final class SignalsReceiver {
         if (!owner) return join(future);
         try {
             boolean result = pollNow();
-            notePep(pepStreamState);
+            // Not after stop(): it has told the PEP the stream is down.
+            synchronized (pepGate) {
+                if (running) notePep(pepStreamState);
+            }
             future.complete(result);
             return result;
         } catch (RuntimeException err) {
@@ -239,12 +270,16 @@ public final class SignalsReceiver {
             delay = Math.min(pollIntervalMs * 4, 60_000);
         }
         if (!running) return;
-        if (scheduler == null) scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
-            Thread thread = new Thread(runnable, "gnap-ssf");
-            thread.setDaemon(true);
-            return thread;
-        });
-        timer = scheduler.schedule(this::loop, delay, TimeUnit.MILLISECONDS);
+        synchronized (pepGate) {
+            if (!running) return;
+            if (scheduler == null || scheduler.isShutdown()) scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "gnap-ssf");
+                thread.setDaemon(true);
+                pollThread = thread;
+                return thread;
+            });
+            timer = scheduler.schedule(this::loop, delay, TimeUnit.MILLISECONDS);
+        }
     }
 
     private boolean pollNow() {
