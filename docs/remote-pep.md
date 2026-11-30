@@ -11,7 +11,7 @@ The PEP never permits by default. A decision is a Permit, a Deny or Unavailable,
 | | `central` | `local` |
 |---|---|---|
 | Who decides | iya-sts, per request (`POST /access/v1/evaluation`) | this process, with the PEP's own XACML engine |
-| Dependency | `com.iyasec:iya-pep` (always on the classpath; there is no feature flag) | the same jar. `local` is the default mode |
+| Dependency | `com.iyasec:iya-pep`, an optional dependency the application adds | the same jar. `local` is the default mode |
 | Latency | one HTTPS round trip per decision | none after the first pull |
 | When iya-sts is down | every decision is Unavailable, and any cached Permit is dropped | decisions continue with the policies held |
 | Policy changes | at once | on the `pep-policies-changed` event, or the next poll |
@@ -105,9 +105,19 @@ The application's own credentials (the client instance key and the GNAP tokens),
 
 ## Build with the feature
 
-This library has no Cargo-style feature and no build flag that turns the PEP off. `library/pom.xml` depends on `com.iyasec:iya-pep:0.1.0`. The local engine is in that jar, so a section that names no `mode` is `local`. A `pep` section is ignored only when it is absent.
+`com.iyasec:iya-pep` is an **optional** dependency of this library (`<optional>true</optional>` in `library/pom.xml`), as the Rust library's `pep` feature. The library builds and works without it. An application that configures a `pep` section adds it itself, as the demo module does:
 
-Until `iya-pep` is on Maven Central, this work stays on `develop`. A merge to `main` publishes `gnap-caep-risc`, and that publish cannot depend on a git pin. The image clones `https://github.com/rcbj/iya-pep-java.git` branch `develop` and runs `mvn -B -DskipTests install` before `mvn -B test` and before `mvn -B -DskipTests package`. A clone that fails because `develop` is not pushed is left failed. Do not run Maven on the host. Bytecode is 17. The test image is `maven:3.9-eclipse-temurin-26`. The demo runtime image is `eclipse-temurin:25-jre`.
+```xml
+<dependency>
+  <groupId>com.iyasec</groupId>
+  <artifactId>iya-pep</artifactId>
+  <version>0.1.0</version>
+</dependency>
+```
+
+A `pep` section without the package on the classpath is refused when the configuration is read, with `GnapError` code `config`: `pep is configured, and this build has no embedded PEP: add the optional dependency com.iyasec:iya-pep to the application (docs/remote-pep.md)`. `PepSupport.available()` says whether it is there. `decide`, `decideGrant` and `pep()` name the package's types, so call them only in an application that has it. The local engine is in that jar, so a section that names no `mode` is `local`. A `pep` section is ignored only when it is absent.
+
+Until `iya-pep` is on Maven Central, this work stays on `develop`. A merge to `main` publishes `gnap-caep-risc`, and that publish cannot depend on a git pin. The image fetches `https://github.com/rcbj/iya-pep-java.git` at a pinned commit (`d2bbf5ee73a93ec3b2aeb01219fc093fbb41c645`, in `Dockerfile`), never a branch, and runs `mvn -B -DskipTests install` before `mvn -B test` and before `mvn -B -DskipTests package`, so the PEP tests always run. A failed fetch is left failed. Do not run Maven on the host. Bytecode is 17. The test image is `maven:3.9-eclipse-temurin-26`. The demo runtime image is `eclipse-temurin:25-jre`.
 
 ## Configure
 
@@ -239,7 +249,7 @@ One command sets it up:
 ADMIN_API_CLIENT_SECRET=… python3 scripts/configure_iya_sts.py --config demo/gnap.json --pep
 ```
 
-`--pep central` selects central. `--pep` with no mode is `local`. It registers the client, then does steps 2 to 6, gives the test user `attr1=abc123` when a test user is requested, and writes `pep` (`name`, `mode`, `assertionKey: generated/pep-key.pem`) into the configuration, keeping other members. `--dry-run` prints the plan, including the key path, and prints no secret. Run again to switch the mode: the account and the key are kept, and the script's own policy is written again.
+`--pep central` selects central. `--pep` with no mode is `local`. It registers the client, then does steps 2 to 6, and writes `pep` (`name`, `mode`, `assertionKey: generated/pep-key.pem`) into the configuration, keeping other members. With a test user (the default), with or without `--pep`, the script also defines the realm's custom attribute `attr1` (a second token, `admin:read admin:security`) and gives the user `attr1=abc123`, as the Rust library's does; the plan lists both calls. `--dry-run` prints the plan, including the key path, and prints no secret. Run again to switch the mode: the account and the key are kept, and the script's own policy is written again.
 
 This demo does not draw a Policy enforcement tab and does not ship `pep.js`. It does serve `GET /pep-status` (JSON, signed in) and puts the same facts on `GET /live-status`. An application can still read `gnap.pep().status()` itself.
 

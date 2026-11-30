@@ -164,6 +164,9 @@ public final class Config {
         if (doc.get("pep") != null) {
             Map<String, Object> section = Json.map(doc.get("pep"));
             if (section == null) throw new GnapError("config", "pep must be an object");
+            // com.iyasec:iya-pep is optional: a section without it is refused
+            // here, and without a section nothing loads EmbeddedPep.
+            PepSupport.require();
             pep = EmbeddedPep.build(section, grantEndpoint, application, ssf != null, tlsCa, base, key);
         }
         Map<String, Object> displayIn = Json.map(doc.get("display"));

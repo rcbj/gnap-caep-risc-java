@@ -4,11 +4,18 @@
 """Register the demo as a GNAP client on a running iya-sts.
 
     ADMIN_API_CLIENT_SECRET=… python scripts/configure_iya_sts.py
+    ADMIN_API_CLIENT_SECRET=… python scripts/configure_iya_sts.py --pep central
     python scripts/configure_iya_sts.py --config demo/gnap.json --dry-run
 
+--pep [central|local] also sets up the demo's embedded PEP (docs/remote-pep.md,
+steps 2 to 6; local when the mode is left out) and writes the configuration's pep section. Run again, it keeps
+the PEP's account and key, binds it again and switches the mode; the application's policy is kept,
+unless it is this script's own (OWN_POLICY_IDS), which is written again with the current rules.
+
 The management API token is minted as sts-api-client (client_credentials, HTTP Basic), audienced
-to <base>/admin-api, scope admin:read admin:write. The secret is ADMIN_API_CLIENT_SECRET or
-STS_ADMIN_API_CLIENT_SECRET. The running container's PORT wins over the shell PORT.
+to <base>/admin-api, scope admin:read admin:write; defining the realm's custom attribute attr1
+(a Security Administrator's change) uses a second token, admin:read admin:security, for that call
+alone. The secret is ADMIN_API_CLIENT_SECRET or STS_ADMIN_API_CLIENT_SECRET. The running container's PORT wins over the shell PORT.
 """
 
 import base64
@@ -375,6 +382,20 @@ def plan_for(files, base, test_user, key_json):
                 "why": f"put {test_user} in {role['group']}",
                 "body": {"group": role["group"], "member": test_user},
             })
+        calls.append({
+            "method": "POST",
+            "path": f"{base}/admin-api/policies/define-person-attribute",
+            "when": "attribute",
+            "why": f"define the realm's custom attribute {TEST_ATTRIBUTE} (unless it is defined), with an admin:security token",
+            "body": {"name": TEST_ATTRIBUTE, "label": "Attribute 1", "syntax": "string", "multiValued": False},
+        })
+        calls.append({
+            "method": "POST",
+            "path": f"{base}/admin-api/users/set-attribute",
+            "when": "attribute",
+            "why": f"give {test_user} {TEST_ATTRIBUTE}={TEST_ATTRIBUTE_VALUE}",
+            "body": {"user": test_user, "attribute": TEST_ATTRIBUTE, "value": TEST_ATTRIBUTE_VALUE},
+        })
     return calls
 
 
@@ -856,8 +877,7 @@ def main(argv=None):
                 raise RuntimeError(f"adding {args['test_user']} to a group was refused: {json.dumps(added['body'])[:300]}")
             group = call["body"].get("group")
             print(f"{args['test_user']} {'was already' if added['body'].get('changed') is False else 'is now'} in {group}.")
-        if args["pep"]:
-            set_test_attribute(api, args["test_user"])
+        set_test_attribute(api, args["test_user"])
     if args["pep"]:
         setup_pep(api, files, args["config"], args["pep_name"], args["pep"])
     print(f"application: {files['application']}")

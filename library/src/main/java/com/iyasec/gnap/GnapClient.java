@@ -6,7 +6,6 @@ package com.iyasec.gnap;
 import com.iyasec.pep.Access;
 import com.iyasec.pep.Decision;
 import com.iyasec.pep.Pep;
-import com.iyasec.pep.PepException;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -239,12 +238,7 @@ public final class GnapClient {
 
     private void startPep() {
         if (config.pep == null) return;
-        try {
-            config.pep.start();
-        } catch (Exception err) {
-            String detail = err instanceof PepException pep ? pep.detail() : err.getMessage();
-            throw new GnapError("config", detail == null || detail.isBlank() ? "the PEP did not start" : detail, err);
-        }
+        EmbeddedPep.start(config.pep);
     }
 
     public Grant ensureFresh(Grant grant, Long now) {

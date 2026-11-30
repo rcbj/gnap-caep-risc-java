@@ -12,7 +12,7 @@ The build and the tests run in a container.
 docker build --target test .
 ```
 
-Bytecode is 17. The test image is `maven:3.9-eclipse-temurin-26`. The demo runtime image is `eclipse-temurin:25-jre`. That target runs the suite in the Maven image. The test stage and the build stage each clone `https://github.com/rcbj/iya-pep-java.git` branch `develop` and install `com.iyasec:iya-pep:0.1.0` before Maven runs the suite or the package. A clone that fails because `develop` is not pushed is left failed. The repository has two Maven modules: `library/` is the library (`com.iyasec:gnap-caep-risc`, nothing else in its jar) and `demo/` is the demo, which depends on it and is never published. The demo image is a later stage and does not run the suite. `docker compose up --build` builds that image and starts the demo.
+Bytecode is 17. The test image is `maven:3.9-eclipse-temurin-26`. The demo runtime image is `eclipse-temurin:25-jre`. That target runs the suite in the Maven image. The test stage and the build stage each fetch `https://github.com/rcbj/iya-pep-java.git` at a pinned commit and install `com.iyasec:iya-pep:0.1.0` before Maven runs the suite or the package. `com.iyasec:iya-pep` is an optional dependency of the library: add it to an application that configures a `pep` section; without it the library works and a `pep` section is refused. The repository has two Maven modules: `library/` is the library (`com.iyasec:gnap-caep-risc`, nothing else in its jar) and `demo/` is the demo, which depends on it and is never published. The demo image is a later stage and does not run the suite. `docker compose up --build` builds that image and starts the demo.
 
 The suite includes `TrustChainTest`, which runs the install script's trust-chain code (Python, installed in the `test` stage) against an HTTPS stub on a four-certificate chain and checks the library trusts the stub through the file it wrote, trusts a reissued leaf from the same CA, and refuses a forged leaf and a wrong host name.
 
@@ -96,7 +96,7 @@ The PEP is a principal of its own: the service account `pep-gnap-demo` (`--pep-n
 
 | Credential | Type | Where it lives | Used for |
 |---|---|---|---|
-| Management client secret | `ADMIN_API_CLIENT_SECRET` or `STS_ADMIN_API_CLIENT_SECRET` | The environment, never a file this script writes | Minting the token for `/admin-api`. Defining `attr1` uses a separate token with `admin:read admin:security` for that call alone, and only when `--pep` and a test user are both set |
+| Management client secret | `ADMIN_API_CLIENT_SECRET` or `STS_ADMIN_API_CLIENT_SECRET` | The environment, never a file this script writes | Minting the token for `/admin-api`. Defining `attr1` uses a separate token with `admin:read admin:security` for that call alone, whenever a test user is set |
 
 The PEP never sees that secret.
 
