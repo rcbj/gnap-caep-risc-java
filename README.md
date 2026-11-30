@@ -52,7 +52,19 @@ The receiver tells the transmitter which people are signed in here, so the strea
 - **Turning it off.** `ssf.addSubjects: false` (default `true`) turns it off. The value must be a boolean when a transmitter is configured.
 - **The PEP's events.** When the embedded PEP wants policy events, `start` also adds the application, `{format: opaque, id: <application>}`, first, and never removes it.
 - **Expired sign-ins.** A tracked sign-in that expires without `untrack` stays subscribed at the transmitter.
-- **The demo.** It tracks every sign-in. Logout untracks the same local id.
+- **The demo.** It tracks every browser session under its cookie id. Logout untracks the same id.
+
+## Thread safety
+
+The library is meant for a web application that serves many people at once.
+
+- **`GnapClient`: share one instance** across every request thread. Grants in progress, used finishes and revoked continuations are kept under locks. A finish is claimed atomically before the continuation request, so a `finishRedirect` or `finishPush` presented twice at once (two tabs, a double click, a replay) continues the grant once. The other call fails with `validation`. Discovery, the issuer's keys and the instance identifier are each fetched by a single flight and published immutably.
+- **`Grant`: not shared.** A grant belongs to one session. `rotate` and `ensureFresh` return a new grant. Store the returned grant in that session. Don't write to one grant from two threads.
+- **`SignalsReceiver`: share one instance.** `track` and `untrack` may be called from any request thread while the poll thread delivers events. Add Subject and Remove Subject are each one step under one lock: the check, the HTTP call and the record together. So a person signing out of one session while signing in to another stays subscribed. `start` is atomic, and concurrent calls start one stream and one poll loop. Call `setAddSubjects`, `setOnError`, `usePep` and `on` before `start`. Handlers run on the poll thread, so they must be thread-safe themselves.
+- **`SessionIndex.Memory`: thread-safe.** Every method is synchronized.
+- **A receiver's credential.** A Shared Signals receiver authenticates with the client's own grant, not a person's. `requestClientGrant` asks for one with no interaction and no subject (RFC 9635 section 1.6.3). The authorization server must allow that client to hold the Shared Signals rights without a person.
+
+The `Concurrency*` test classes check this contract: several users signing in at once, one-time finishes, the shared stores, Shared Signals subjects and events, and the demo serving several browsers.
 
 ## Embedded PEP
 
@@ -81,7 +93,7 @@ Every credential the library, its demo and its embedded PEP hold, who makes each
 | **GNAP access token** | Key-bound token | iya-sts, at the end of a grant | In process memory only (the demo's session table). Pages do not show it | The grant's access rights (`ssf.read`, `ssf.manage` in the demo), sent with the key proof | It issued it | `ensureFresh` rotates it through the management URI when 60 s or less are left |
 | **Management access token** | Key-bound token | iya-sts, with the grant | Memory only | Rotating the access token (`rotate`) | It issued it | Comes back with each rotation |
 | **Continuation access token** | Key-bound token | iya-sts, with the pending and the finished grant | Memory only | Continuing the grant after interaction (`finishRedirect`), and revoking it (`revoke`, a DELETE of the continuation URI at sign-out) | It issued it | Per grant |
-| **The token for Shared Signals calls** | The GNAP access token above | — | Memory only | Stream discovery, creation, update, polls and verification. The demo signs each call with the latest grant's access token and the client instance key's proof. There is no separate Shared Signals TLS client key | The `ssf.read` / `ssf.manage` rights on that token | Follows the access token |
+| **The token for Shared Signals calls** | A key-bound GNAP access token from the client's own grant (`requestClientGrant`: no interaction, no person) | iya-sts | Memory only | Stream discovery, creation, update, polls and verification. The demo signs each call with that token and the client key's proof, never with a person's grant. There is no separate Shared Signals TLS client key | The `ssf.read` / `ssf.manage` rights on that token | Rotated through its manage URI when it nears expiry |
 | **The test user's password** (demo only) | Password | iya-sts generates it, or you give `GNAP_DEMO_USER_PASSWORD` | `demo/generated/<user>.password`, created 0600, only when iya-sts generated it; only the path is printed | Signing in to iya-sts as `gnap-demo-user` to try the demo | The directory | Set `GNAP_DEMO_USER_PASSWORD` and run the install script again: an existing user's password is set to it |
 
 ### The embedded PEP's credentials
@@ -118,6 +130,8 @@ docker compose up --build
 ```
 
 `PORT` defaults to 3000 and is the bind port. Loopback finish and display URLs follow `PORT`. Any other host is left as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. `GET /healthz` returns `ok`. The home page has a sign-in control; `/login` starts a grant, `/callback` finishes it, and `POST /logout` signs out. `GET /live-status` is JSON for the sign-in and the Shared Signals events this process has accepted: `signedIn`, `subject` (the account username), `receiver`, events of `type` and `jti`, and `pep` once the client is loaded. It does not include tokens. `GET /pep-status` is the PEP status for a signed-in browser.
+
+The demo serves requests in parallel on a thread pool. Each browser has its own session, keyed by its cookie, and the cookies carry `Secure` when `PUBLIC_URL` is https. Every signed-in user sees every Shared Signals event in the live list. A session-revoked event ends only the sessions of the person or email it names. The Shared Signals receiver starts at the first sign-in, with the client's own grant.
 
 The shipped `demo/gnap.json` leaves `signals` on by omitting the key. Key material is `file:` or `env:` and is not in the tree. Generate a key, then register the application with the Python registrar in this repo:
 

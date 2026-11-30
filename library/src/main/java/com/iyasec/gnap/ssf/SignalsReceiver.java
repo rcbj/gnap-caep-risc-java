@@ -20,6 +20,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -30,7 +32,18 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 
-/** One Shared Signals poll stream (RFC 8936) for CAEP and RISC. */
+/**
+ * One Shared Signals poll stream (RFC 8936) for CAEP and RISC.
+ *
+ * <p>Thread safety: one receiver is shared by every request thread and its own
+ * poll thread. {@link #track} and {@link #untrack} may be called from any
+ * thread; Add Subject and Remove Subject are each one step under one lock, the
+ * check, the HTTP call and the record together, so concurrent sign-ins and
+ * sign-outs of one person leave the transmitter holding the subject exactly
+ * while a session of theirs is tracked. {@link #start} is atomic: concurrent
+ * callers start one stream and one poll loop. Configure it
+ * ({@link #setAddSubjects}, {@link #usePep}, {@link #on}) before {@link #start}.
+ */
 public final class SignalsReceiver {
     public static final String POLL = "urn:ietf:rfc:8936";
     private static final Pattern RETRY = Pattern.compile("publishes no|signing key|does not verify");
@@ -45,17 +58,20 @@ public final class SignalsReceiver {
     private final int maxEvents;
     private final BiConsumer<List<String>, Event> onEnd;
     private final SessionIndex.Memory index;
+    /** Guarded by itself, held across each Add or Remove Subject call. */
     private final Set<String> added = new LinkedHashSet<>();
-    private boolean addSubjects = true;
-    private Consumer<String> onError;
-    private Pep pep;
+    private volatile boolean addSubjects = true;
+    private volatile Consumer<String> onError;
+    private volatile Pep pep;
     /** Requested or Excluded, kept across a Down report so a later good poll restores it. */
     private EventStream pepStreamState;
-    private final Map<String, List<Consumer<Event>>> handlers = new LinkedHashMap<>();
-    private Map<String, Object> config;
-    private Map<String, Object> stream;
-    private List<Map<String, Object>> keys = List.of();
-    private long keysAt;
+    private final Map<String, List<Consumer<Event>>> handlers = new ConcurrentHashMap<>();
+    private volatile Map<String, Object> config;
+    private volatile Map<String, Object> stream;
+    private volatile List<Map<String, Object>> keys = List.of();
+    private volatile long keysAt;
+    /** Makes {@link #start} one step. */
+    private final Object startGate = new Object();
     private volatile boolean running;
     private final List<String> ack = new ArrayList<>();
     private final Map<String, Object> errs = new LinkedHashMap<>();
@@ -135,12 +151,19 @@ public final class SignalsReceiver {
         if (gone != null) subjectGone(gone);
     }
     public SignalsReceiver on(String type, Consumer<Event> handler) {
-        handlers.computeIfAbsent(type, key -> new ArrayList<>()).add(handler);
+        handlers.computeIfAbsent(type, key -> new CopyOnWriteArrayList<>()).add(handler);
         return this;
     }
 
     public void start() {
-        if (running) return;
+        synchronized (startGate) {
+            if (running) return;
+            startNow();
+        }
+        loop();
+    }
+
+    private void startNow() {
         config = discover();
         jwks(true);
         stream = ensureStream();
@@ -168,7 +191,6 @@ public final class SignalsReceiver {
         }
         for (SessionIndex.Tracked session : tracked) subjectAdded(session);
         running = true;
-        loop();
     }
 
     /**
@@ -575,25 +597,29 @@ public final class SignalsReceiver {
         String[] where = subjectEndpoint("add_subject_endpoint");
         if (where == null) return;
         String key = Json.dumps(subject);
+        String line;
+        // One lock across the check, the call and the record: a concurrent
+        // Remove Subject for the same person cannot interleave with this one.
         synchronized (added) {
             if (added.contains(key)) return;
-        }
-        String format = subject.get("format") instanceof String text ? text : "";
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("stream_id", where[1]);
-        body.put("subject", subject);
-        body.put("verified", true);
-        try {
-            Reply reply = call("POST", where[0], body);
-            if (reply.status == 200 || reply.status == 201 || reply.status == 204) {
-                synchronized (added) { added.add(key); }
-                return;
+            String format = subject.get("format") instanceof String text ? text : "";
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("stream_id", where[1]);
+            body.put("subject", subject);
+            body.put("verified", true);
+            try {
+                Reply reply = call("POST", where[0], body);
+                if (reply.status == 200 || reply.status == 201 || reply.status == 204) {
+                    added.add(key);
+                    return;
+                }
+                line = "ssf: Add Subject (" + format + ") for " + what + " on stream " + where[1] + " answered " + reply.status + ": " + clip(reply.body);
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+                line = "ssf: Add Subject (" + format + ") for " + what + " on stream " + where[1] + " failed: " + err.getMessage();
             }
-            report("ssf: Add Subject (" + format + ") for " + what + " on stream " + where[1] + " answered " + reply.status + ": " + clip(reply.body));
-        } catch (RuntimeException err) {
-            Caught.warn(err);
-            report("ssf: Add Subject (" + format + ") for " + what + " on stream " + where[1] + " failed: " + err.getMessage());
         }
+        report(line);
     }
 
     private void subjectGone(SessionIndex.Tracked session) {
@@ -601,34 +627,38 @@ public final class SignalsReceiver {
         Map<String, Object> subject = subjectOf(session);
         if (subject == null) return;
         String key = Json.dumps(subject);
+        String line;
+        // The same lock as Add Subject, held across the index check, the call
+        // and the record. A session of this person tracked while it is held
+        // waits here, and then adds the subject back. Lock order: added, then
+        // index; nothing takes them the other way round.
         synchronized (added) {
             if (!added.contains(key)) return;
+            List<SessionIndex.Tracked> remaining;
+            synchronized (index) {
+                remaining = index.snapshot();
+            }
+            for (SessionIndex.Tracked other : remaining) {
+                Map<String, Object> theirs = subjectOf(other);
+                if (theirs != null && key.equals(Json.dumps(theirs))) return;
+            }
+            added.remove(key);
+            String[] where = subjectEndpoint("remove_subject_endpoint");
+            if (where == null) return;
+            String format = subject.get("format") instanceof String text ? text : "";
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("stream_id", where[1]);
+            body.put("subject", subject);
+            try {
+                Reply reply = call("POST", where[0], body);
+                if (reply.status == 200 || reply.status == 204) return;
+                line = "ssf: Remove Subject (" + format + ") for a signed-out person on stream " + where[1] + " answered " + reply.status + ": " + clip(reply.body);
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+                line = "ssf: Remove Subject (" + format + ") for a signed-out person on stream " + where[1] + " failed: " + err.getMessage();
+            }
         }
-        List<SessionIndex.Tracked> remaining;
-        synchronized (index) {
-            remaining = index.snapshot();
-        }
-        for (SessionIndex.Tracked other : remaining) {
-            Map<String, Object> theirs = subjectOf(other);
-            if (theirs != null && key.equals(Json.dumps(theirs))) return;
-        }
-        synchronized (added) {
-            if (!added.remove(key)) return;
-        }
-        String[] where = subjectEndpoint("remove_subject_endpoint");
-        if (where == null) return;
-        String format = subject.get("format") instanceof String text ? text : "";
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("stream_id", where[1]);
-        body.put("subject", subject);
-        try {
-            Reply reply = call("POST", where[0], body);
-            if (reply.status == 200 || reply.status == 204) return;
-            report("ssf: Remove Subject (" + format + ") for a signed-out person on stream " + where[1] + " answered " + reply.status + ": " + clip(reply.body));
-        } catch (RuntimeException err) {
-            Caught.warn(err);
-            report("ssf: Remove Subject (" + format + ") for a signed-out person on stream " + where[1] + " failed: " + err.getMessage());
-        }
+        report(line);
     }
 
     /**
