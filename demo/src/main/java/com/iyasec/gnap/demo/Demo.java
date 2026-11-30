@@ -37,21 +37,45 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
 
 /**
  * A small GNAP sign-in demo. PORT is the bind port. Loopback finish URLs follow it.
  * PUBLIC_URL or --public-url replaces the origin and keeps the path.
  * GET /live-status is the sign-in, the Shared Signals events, and the embedded PEP's
  * status. It has no tokens. GET /pep-status is that PEP status for a signed-in browser.
+ *
+ * <p>Requests are served concurrently on a thread pool. Each browser's state is
+ * its own entry in {@link #SESSIONS}, keyed by its cookie; nothing about one
+ * user is kept in a process-wide field. The GNAP client is built once, before
+ * the server listens. The Shared Signals receiver authenticates with this
+ * client's own grant, never with a person's. A session-revoked event ends only
+ * the sessions of the person or email it names. Every signed-in user sees every
+ * event in the live list. A browser holds one session: a sign-in that finishes
+ * while another of the same browser's finishes is revoked rather than placed,
+ * and a new sign-in ends the session the browser already had.
  */
 public final class Demo {
     private static final Path HERE = Path.of("demo");
     private static final byte[] SECRET = secret();
-    private static GnapClient gnap;
-    private static String gnapError;
-    private static SignalsReceiver receiver;
-    private static GnapClient.Grant latest;
-    private static final Map<String, Session> SESSIONS = new ConcurrentHashMap<>();
+    private static volatile GnapClient gnap;
+    private static volatile String gnapError;
+    private static volatile SignalsReceiver receiver;
+    /** The receiver's own client grant (RFC 9635 section 1.6.3), rotated in place. Guarded by RECEIVER_LOCK. */
+    private static GnapClient.Grant receiverGrant;
+    private static final Object CLIENT_LOCK = new Object();
+    private static final Object RECEIVER_LOCK = new Object();
+    /** Set by {@link #serve} from the public URL: the cookies carry Secure on https. */
+    private static volatile boolean secureCookies;
+    static final Map<String, Session> SESSIONS = new ConcurrentHashMap<>();
+    /**
+     * The one session each browser's sign-in flow placed, by flow id. A
+     * browser's sign-ins share a flow (the gpending cookie carries it from one
+     * /login to the next), so when two of them finish at once only the first
+     * places a session; the other's grant is revoked. An entry lives exactly as
+     * long as its session.
+     */
+    static final Map<String, String> FLOWS = new ConcurrentHashMap<>();
     private static final List<Map<String, String>> LIVE_EVENTS = new CopyOnWriteArrayList<>();
     private static volatile String receiverState = "";
 
@@ -68,20 +92,34 @@ public final class Demo {
         }
         int port = Integer.parseInt(System.getenv().getOrDefault("PORT", "3000"));
         String configPath = System.getenv().getOrDefault("GNAP_CONFIG", HERE.resolve("gnap.json").toString());
-        boolean explicit = given;
+        serve(new InetSocketAddress(port), publicUrl, given, Path.of(configPath));
+        System.out.println("gnap-caep-risc demo on port " + port + ", configuration " + configPath);
+    }
+
+    /**
+     * Binds, builds the GNAP client for that port, then starts serving on a
+     * thread pool. The client is built BEFORE the server accepts a request.
+     * A client that cannot be built yet is retried by the first request that
+     * needs it, under a lock.
+     */
+    static HttpServer serve(InetSocketAddress address, String publicUrl, boolean explicit, Path configPath) throws IOException {
         String published = publicUrl == null ? "" : publicUrl.replaceAll("/+$", "");
-        HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
+        secureCookies = published.startsWith("https://");
+        HttpServer server = HttpServer.create(address, 0);
+        int port = server.getAddress().getPort();
+        tryClient(configPath, port, published, explicit);
         server.createContext("/", exchange -> {
             try {
-                handle(exchange, port, published, explicit, Path.of(configPath));
+                handle(exchange, port, published, explicit, configPath);
             } catch (Exception err) {
                 Caught.error(err);
                 byte[] body = page("Error", "<h1>Something went wrong</h1><p>" + esc(err.getMessage()) + "</p>").getBytes(StandardCharsets.UTF_8);
                 write(exchange, 500, body, "text/html; charset=utf-8", null);
             }
         });
+        server.setExecutor(Executors.newCachedThreadPool());
         server.start();
-        System.out.println("gnap-caep-risc demo on port " + port + ", configuration " + configPath);
+        return server;
     }
 
     private static void handle(HttpExchange exchange, int port, String publicUrl, boolean given, Path config) throws Exception {
@@ -175,22 +213,40 @@ public final class Demo {
         body.put("receiver", receiverState);
         body.put("events", List.copyOf(LIVE_EVENTS));
         // The embedded PEP's status holds no secret. syncToken is a policy version.
-        if (gnap != null && gnap.pep() != null) body.put("pep", pepSummary(gnap.pep()));
+        GnapClient client = gnap;
+        if (client != null && client.pep() != null) body.put("pep", pepSummary(client.pep()));
         write(exchange, 200, Json.dumps(body).getBytes(StandardCharsets.UTF_8), "application/json", null);
     }
 
-    private static void rememberEvent(SignalsReceiver.Event event) {
+    static void rememberEvent(SignalsReceiver.Event event) {
         Map<String, String> row = new LinkedHashMap<>();
         row.put("type", event.type == null ? "" : event.type);
         row.put("jti", event.jti == null ? "" : event.jti);
         LIVE_EVENTS.add(row);
-        if (!Events.SESSION_REVOKED.equals(event.type) || SESSIONS.isEmpty()) return;
-        // onEnd removes SESSIONS by the tracked local id. This demo tracks the
-        // grant id, or the subject, and the browser cookie is a different id,
-        // so session-revoked can arrive while that one session is still signed
-        // in. End it.
-        System.out.println("ssf: session-revoked left the cookie session signed in; the receiver tracks the grant id, not that cookie, so ending this demo's one session");
-        SESSIONS.clear();
+        if (!Events.SESSION_REVOKED.equals(event.type)) return;
+        // The receiver tracks each browser session by its cookie id, so onEnd
+        // has already ended the sessions it matched. A session-revoked that
+        // names only an IdP session this demo did not see still names a person
+        // or an email: end that person's sessions, and nobody else's.
+        int ended = endSessionsOf(event.subject);
+        if (ended > 0) System.out.println("ssf: session-revoked ended " + ended + " session(s) of the person it names");
+    }
+
+    /** Ends the sessions whose person matches the event subject's person (sub) or email. Returns how many. */
+    static int endSessionsOf(Map<String, String> subject) {
+        if (subject == null) return 0;
+        String person = subject.get("person");
+        String email = subject.get("email");
+        if ((person == null || person.isBlank()) && (email == null || email.isBlank())) return 0;
+        int ended = 0;
+        for (Map.Entry<String, Session> entry : SESSIONS.entrySet()) {
+            Subject.Person who = entry.getValue().person;
+            if (who == null) continue;
+            boolean same = (person != null && !person.isBlank() && person.equals(who.sub))
+                    || (email != null && !email.isBlank() && who.email != null && email.equalsIgnoreCase(who.email));
+            if (same && endSession(entry.getKey(), entry.getValue(), false)) ended++;
+        }
+        return ended;
     }
 
     /** The account username, else the email, else the subject. The heading and /live-status use this. */
@@ -228,7 +284,8 @@ public final class Demo {
             return;
         }
         Map<String, Object> body = new LinkedHashMap<>();
-        Pep pep = gnap == null ? null : gnap.pep();
+        GnapClient client = gnap;
+        Pep pep = client == null ? null : client.pep();
         if (pep == null) {
             body.put("enabled", false);
             body.put("why", "no pep section is configured");
@@ -256,7 +313,8 @@ public final class Demo {
     }
 
     private static String siteNav() {
-        boolean pep = gnap != null && gnap.pep() != null;
+        GnapClient client = gnap;
+        boolean pep = client != null && client.pep() != null;
         String extra = pep ? "<a href=\"/attribute-protected\">Attribute-protected</a><a href=\"/orders/42\">Order 42</a>" : "";
         return "<nav class=\"site-nav\" aria-label=\"Demo pages\"><a href=\"/\">Demo home</a>" + extra + "</nav>";
     }
@@ -278,12 +336,21 @@ public final class Demo {
 
     private static void login(HttpExchange exchange, Path config, int port, String publicUrl, boolean given) throws Exception {
         try {
-            GnapClient.GrantResult started = client(config, port, publicUrl, given).requestGrant();
+            GnapClient client = client(config, port, publicUrl, given);
+            // This browser's sign-in flow: kept from an earlier /login of the
+            // same browser that has not finished, else new.
+            Map<String, Object> earlier = Json.map(unseal(cookie(exchange, "gpending")));
+            String flow = earlier != null && earlier.get("flow") instanceof String text && !text.isBlank() ? text : Json.b64url(random(18));
+            GnapClient.GrantResult started = client.requestGrant();
             if (started.grant != null) {
-                place(exchange, started.grant, null);
+                place(exchange, client, started.grant, flow, null);
                 return;
             }
-            String cookie = "gpending=" + seal(Json.obj("ids", List.of(started.pending.id))) + "; Path=/callback; Max-Age=600; HttpOnly; SameSite=Lax";
+            List<String> ids = new ArrayList<>();
+            if (earlier != null && earlier.get("ids") instanceof List<?> list) for (Object item : list) ids.add(String.valueOf(item));
+            ids.add(started.pending.id);
+            while (ids.size() > 5) ids.remove(0);
+            String cookie = "gpending=" + seal(Json.obj("flow", flow, "ids", ids)) + "; Path=/; Max-Age=600; HttpOnly; SameSite=Lax" + secure();
             exchange.getResponseHeaders().add("Location", started.redirectUrl);
             exchange.getResponseHeaders().add("Cache-Control", "no-store");
             write(exchange, 302, new byte[0], "text/plain", cookie);
@@ -297,13 +364,15 @@ public final class Demo {
         Map<String, Object> pending = Json.map(unseal(cookie(exchange, "gpending")));
         List<String> ids = new ArrayList<>();
         if (pending != null && pending.get("ids") instanceof List<?> list) for (Object item : list) ids.add(String.valueOf(item));
-        String clear = "gpending=; Path=/callback; Max-Age=0; HttpOnly; SameSite=Lax";
+        String flow = pending != null && pending.get("flow") instanceof String text && !text.isBlank() ? text : Json.b64url(random(18));
+        String clear = "gpending=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax" + secure();
         try {
             Map<String, String> query = query(exchange.getRequestURI().getRawQuery());
-            GnapClient.Finished done = client(config, port, publicUrl, given).finishRedirect(query, ids);
+            GnapClient client = client(config, port, publicUrl, given);
+            GnapClient.Finished done = client.finishRedirect(query, ids);
             if (done.grant.subject == null) throw new GnapError("validation", "the grant has no subject");
-            place(exchange, done.grant, clear);
-            watch(done.grant, config);
+            String id = place(exchange, client, done.grant, flow, clear);
+            if (id != null) watch(id, done.grant, config);
         } catch (Exception err) {
             Caught.error(err);
             write(exchange, 400, page("Sign-in failed", "<h1>Sign-in failed</h1><p>" + esc(err.getMessage()) + "</p>").getBytes(StandardCharsets.UTF_8), "text/html; charset=utf-8", clear);
@@ -313,25 +382,20 @@ public final class Demo {
     private static void logout(HttpExchange exchange) throws Exception {
         Map<String, Object> opened = Json.map(unseal(cookie(exchange, "gsid")));
         if (opened != null) {
-            Session session = SESSIONS.remove(String.valueOf(opened.get("id")));
-            if (session != null && session.grant != null) {
-                try { if (receiver != null) receiver.untrack(localId(session.grant)); } catch (Exception ignored) {
-                    Caught.error(ignored);
-                }
-                try { if (gnap != null) gnap.revoke(session.grant); } catch (Exception ignored) {
-                    Caught.error(ignored);
-                }
-            }
+            String id = String.valueOf(opened.get("id"));
+            Session session = SESSIONS.get(id);
+            if (session != null) endSession(id, session, true);
         }
         exchange.getResponseHeaders().add("Location", "/");
-        write(exchange, 303, new byte[0], "text/plain", "gsid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax");
+        write(exchange, 303, new byte[0], "text/plain", "gsid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax" + secure());
     }
 
     private static void push(HttpExchange exchange, Path config, int port, String publicUrl, boolean given) throws Exception {
         try {
             String text = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-            GnapClient.Finished done = client(config, port, publicUrl, given).finishPush(text.isBlank() ? null : Json.parse(text));
-            if (done.grant.subject != null) watch(done.grant, config);
+            // A push finish has no browser to give a session to, so nothing is
+            // tracked for it: there is no session for an event to end.
+            client(config, port, publicUrl, given).finishPush(text.isBlank() ? null : Json.parse(text));
             write(exchange, 204, new byte[0], "text/plain", null);
         } catch (Exception err) {
             Caught.error(err);
@@ -339,13 +403,59 @@ public final class Demo {
         }
     }
 
-    private static void place(HttpExchange exchange, GnapClient.Grant grant, String extra) throws Exception {
-        String id = Json.b64url(random(9));
-        SESSIONS.put(id, new Session(grant.subject, grant));
+    /**
+     * Gives the browser the session of a finished sign-in, keeping it to ONE
+     * session. When another sign-in of the same flow already placed a session
+     * (two finishing at once), this grant is revoked and nothing is placed: the
+     * browser keeps that one. Otherwise the new session replaces the one the
+     * browser already had, which is ended and its grant revoked. Returns the new
+     * session id, or null when this sign-in was the one discarded.
+     */
+    private static String place(HttpExchange exchange, GnapClient client, GnapClient.Grant grant, String flow, String extra) throws Exception {
+        String id = Json.b64url(random(18));
         exchange.getResponseHeaders().add("Location", "/");
-        exchange.getResponseHeaders().add("Set-Cookie", "gsid=" + seal(Json.obj("id", id)) + "; Path=/; HttpOnly; SameSite=Lax");
         if (extra != null) exchange.getResponseHeaders().add("Set-Cookie", extra);
+        if (FLOWS.putIfAbsent(flow, id) != null) {
+            revoke(client, grant);
+            write(exchange, 303, new byte[0], "text/plain", null);
+            return null;
+        }
+        SESSIONS.put(id, new Session(grant.subject, grant, flow));
+        Map<String, Object> opened = Json.map(unseal(cookie(exchange, "gsid")));
+        if (opened != null) {
+            String prior = String.valueOf(opened.get("id"));
+            Session replaced = SESSIONS.get(prior);
+            if (replaced != null && !prior.equals(id)) endSession(prior, replaced, true);
+        }
+        exchange.getResponseHeaders().add("Set-Cookie", "gsid=" + seal(Json.obj("id", id)) + "; Path=/; HttpOnly; SameSite=Lax" + secure());
         write(exchange, 303, new byte[0], "text/plain", null);
+        return id;
+    }
+
+    /**
+     * Ends one session: removed, its flow freed, untracked from the Shared
+     * Signals receiver and, when {@code revoke}, its grant revoked. False when
+     * it had already ended.
+     */
+    static boolean endSession(String id, Session session, boolean revoke) {
+        if (!SESSIONS.remove(id, session)) return false;
+        if (session.flow() != null) FLOWS.remove(session.flow(), id);
+        untrack(id);
+        if (revoke) revoke(gnap, session.grant());
+        return true;
+    }
+
+    private static void revoke(GnapClient client, GnapClient.Grant grant) {
+        if (client == null || grant == null || grant.continuation == null) return;
+        try {
+            client.revoke(grant);
+        } catch (Exception ignored) {
+            Caught.error(ignored);
+        }
+    }
+
+    private static String secure() {
+        return secureCookies ? "; Secure" : "";
     }
 
     private static void order(HttpExchange exchange, String method, String id, Path config, int port, String publicUrl, boolean given) throws Exception {
@@ -436,71 +546,115 @@ public final class Demo {
         write(exchange, status, page(title, body, session).getBytes(StandardCharsets.UTF_8), "text/html; charset=utf-8", null);
     }
 
-    private static void watch(GnapClient.Grant grant, Path config) {
-        latest = grant;
-        if (receiver != null) {
-            trackGrant(grant);
-            return;
-        }
-        Map<String, Object> raw;
-        try { raw = Json.map(Json.parse(Files.readString(config))); } catch (Exception err) {
-            Caught.warn(err);
-            return;
-        }
-        if (raw == null || Boolean.FALSE.equals(raw.get("signals"))) {
-            receiverState = "not configured (signals are off)";
-            return;
-        }
-        Map<String, Object> ssf = Json.map(raw.get("ssf"));
-        if (ssf == null || !(ssf.get("transmitter") instanceof String transmitter)) {
-            receiverState = "not configured (no ssf block in the configuration file)";
-            return;
-        }
-        long interval = ssf.get("pollIntervalMs") instanceof Number number ? number.longValue() : 5000L;
-        receiver = new SignalsReceiver(transmitter, (ids, event) -> { for (String id : ids) SESSIONS.remove(id); }, gnap.tls(), request -> {
-            if (latest == null) return Map.of();
-            return gnap.authorizationHeaders(latest, String.valueOf(request.get("method")), String.valueOf(request.get("url")), request.get("body") instanceof String body ? body : null);
-        }, interval);
-        receiver.on("*", Demo::rememberEvent);
-        if (gnap != null) {
-            receiver.setAddSubjects(gnap.config().addSubjects);
-            receiver.usePep(gnap.pep());
-        }
+    /**
+     * Tracks one browser session (its cookie id) for Shared Signals, starting
+     * the receiver first if it is not running. The receiver is started once,
+     * under a lock, with this client's own grant.
+     */
+    private static void watch(String sessionId, GnapClient.Grant grant, Path config) {
+        SignalsReceiver running = ensureReceiver(config);
+        if (running == null || grant == null || grant.subject == null) return;
+        running.track(SessionIndex.fromPerson(sessionId, grant.subject, grant.expiresAt));
+    }
+
+    private static void untrack(String sessionId) {
+        SignalsReceiver running = receiver;
+        if (running == null) return;
         try {
-            receiver.start();
-            trackGrant(grant);
-            Object streamId = receiver.stream() == null ? "" : receiver.stream().get("stream_id");
-            receiverState = "polling stream " + streamId + " at " + transmitter;
-        } catch (Exception err) {
-            Caught.error(err);
-            System.out.println("ssf: not started: " + err.getMessage());
-            receiverState = "not running: " + err.getMessage();
-            receiver = null;
+            running.untrack(sessionId);
+        } catch (Exception ignored) {
+            Caught.error(ignored);
         }
     }
 
-    private static void trackGrant(GnapClient.Grant grant) {
-        if (receiver == null || grant == null || grant.subject == null) return;
-        receiver.track(SessionIndex.fromPerson(localId(grant), grant.subject, grant.expiresAt));
+    private static SignalsReceiver ensureReceiver(Path config) {
+        SignalsReceiver known = receiver;
+        if (known != null) return known;
+        synchronized (RECEIVER_LOCK) {
+            if (receiver != null) return receiver;
+            GnapClient client = gnap;
+            if (client == null) return null;
+            Map<String, Object> raw;
+            try { raw = Json.map(Json.parse(Files.readString(config))); } catch (Exception err) {
+                Caught.warn(err);
+                return null;
+            }
+            if (raw == null || Boolean.FALSE.equals(raw.get("signals"))) {
+                receiverState = "not configured (signals are off)";
+                return null;
+            }
+            Map<String, Object> ssf = Json.map(raw.get("ssf"));
+            if (ssf == null || !(ssf.get("transmitter") instanceof String transmitter)) {
+                receiverState = "not configured (no ssf block in the configuration file)";
+                return null;
+            }
+            long interval = ssf.get("pollIntervalMs") instanceof Number number ? number.longValue() : 5000L;
+            try {
+                // The receiver's own grant: this client acting for itself, no person.
+                receiverGrant = client.requestClientGrant(null);
+            } catch (Exception err) {
+                Caught.error(err);
+                System.out.println("ssf: not started: the client grant was refused: " + err.getMessage());
+                receiverState = "not running: the receiver's client grant was refused: " + err.getMessage();
+                return null;
+            }
+            SignalsReceiver created = new SignalsReceiver(transmitter, (ids, event) -> {
+                // The receiver untracks these itself; drop the sessions and free their flows.
+                for (String id : ids) {
+                    Session ended = SESSIONS.remove(id);
+                    if (ended != null && ended.flow() != null) FLOWS.remove(ended.flow(), id);
+                }
+            }, client.tls(),
+                    request -> receiverHeaders(client, request), interval);
+            created.on("*", Demo::rememberEvent);
+            created.setAddSubjects(client.config().addSubjects);
+            created.usePep(client.pep());
+            try {
+                created.start();
+                Object streamId = created.stream() == null ? "" : created.stream().get("stream_id");
+                receiverState = "polling stream " + streamId + " at " + transmitter;
+                receiver = created;
+                return created;
+            } catch (Exception err) {
+                Caught.error(err);
+                System.out.println("ssf: not started: " + err.getMessage());
+                receiverState = "not running: " + err.getMessage();
+                return null;
+            }
+        }
     }
 
-    private static String localId(GnapClient.Grant grant) {
-        if (grant.grantId != null && !grant.grantId.isBlank()) return grant.grantId;
-        return grant.subject == null || grant.subject.sub == null ? "" : grant.subject.sub;
+    /** The receiver's proof headers, from its own grant, rotated when it nears expiry. */
+    private static Map<String, String> receiverHeaders(GnapClient client, Map<String, Object> request) {
+        GnapClient.Grant grant;
+        synchronized (RECEIVER_LOCK) {
+            if (receiverGrant == null) return Map.of();
+            try {
+                receiverGrant = client.ensureFresh(receiverGrant, null);
+            } catch (Exception err) {
+                Caught.warn(err);
+            }
+            grant = receiverGrant;
+        }
+        return client.authorizationHeaders(grant, String.valueOf(request.get("method")), String.valueOf(request.get("url")), request.get("body") instanceof String body ? body : null);
     }
 
     private static GnapClient client(Path config, int port, String publicUrl, boolean given) throws Exception {
-        if (gnap == null) {
+        GnapClient known = gnap;
+        if (known != null) return known;
+        synchronized (CLIENT_LOCK) {
+            if (gnap != null) return gnap;
             try {
-                gnap = GnapClient.create(GnapClient.resolve(readRaw(config, port, publicUrl, given), config.getParent()));
+                GnapClient built = GnapClient.create(GnapClient.resolve(readRaw(config, port, publicUrl, given), config.getParent()));
                 gnapError = null;
+                gnap = built;
+                return built;
             } catch (Exception err) {
                 Caught.error(err);
                 gnapError = err instanceof GnapError g ? g.code + ": " + g.getMessage() : err.getMessage();
                 throw err;
             }
         }
-        return gnap;
     }
 
     private static GnapClient tryClient(Path config, int port, String publicUrl, boolean given) {
@@ -634,5 +788,5 @@ public final class Demo {
         return bytes;
     }
 
-    private record Session(Subject.Person person, GnapClient.Grant grant) {}
+    record Session(Subject.Person person, GnapClient.Grant grant, String flow) {}
 }
