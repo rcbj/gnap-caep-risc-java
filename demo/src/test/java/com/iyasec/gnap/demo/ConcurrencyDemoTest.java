@@ -56,7 +56,13 @@ class ConcurrencyDemoTest {
     static ExecutorService pool;
     static final AtomicInteger grants = new AtomicInteger();
     static final Map<Integer, String> nonces = new ConcurrentHashMap<>();
+    /** The grant number each person's sign-in got. */
+    static final Map<String, Integer> grantOf = new ConcurrentHashMap<>();
     static final List<String> ssfAuthorizations = Collections.synchronizedList(new ArrayList<>());
+    /** The continuation URI paths the demo revoked (DELETE). */
+    static final List<String> revoked = Collections.synchronizedList(new ArrayList<>());
+    /** The people the transmitter holds as stream subjects. Guarded by itself. */
+    static final java.util.Set<String> subjects = new java.util.HashSet<>();
 
     @BeforeAll
     static void up() throws Exception {
@@ -140,19 +146,108 @@ class ConcurrencyDemoTest {
     void concurrencySessionRevokedEndsOnlyThatPersonsSessions() {
         Subject.Person ada = person("urn:uuid:ada", "ada@example.com");
         Subject.Person bob = person("urn:uuid:bob", "bob@example.com");
-        Demo.SESSIONS.put("ada-1", new Demo.Session(ada, null));
-        Demo.SESSIONS.put("ada-2", new Demo.Session(ada, null));
-        Demo.SESSIONS.put("bob-1", new Demo.Session(bob, null));
+        Demo.SESSIONS.put("ada-1", new Demo.Session(ada, null, null));
+        Demo.SESSIONS.put("ada-2", new Demo.Session(ada, null, null));
+        Demo.SESSIONS.put("bob-1", new Demo.Session(bob, null, null));
         Demo.rememberEvent(new SignalsReceiver.Event(Events.SESSION_REVOKED, Map.of(), Map.of("person", "urn:uuid:ada"), "jti-1", List.of(), false));
         assertFalse(Demo.SESSIONS.containsKey("ada-1"));
         assertFalse(Demo.SESSIONS.containsKey("ada-2"));
         assertTrue(Demo.SESSIONS.containsKey("bob-1"), "an event about Ada signed Bob out");
         Demo.rememberEvent(new SignalsReceiver.Event(Events.SESSION_REVOKED, Map.of(), Map.of("email", "BOB@example.com"), "jti-2", List.of(), false));
         assertFalse(Demo.SESSIONS.containsKey("bob-1"));
-        Demo.SESSIONS.put("bob-2", new Demo.Session(bob, null));
+        Demo.SESSIONS.put("bob-2", new Demo.Session(bob, null, null));
         Demo.rememberEvent(new SignalsReceiver.Event(Events.SESSION_REVOKED, Map.of(), Map.of("idp_session", "unknown"), "jti-3", List.of(), false));
         assertTrue(Demo.SESSIONS.containsKey("bob-2"), "an event naming nobody signed somebody out");
         Demo.SESSIONS.remove("bob-2");
+    }
+
+    /**
+     * A brand-new browser (no gsid) starts two sign-ins, one after the other,
+     * and both finish at the same moment. The browser keeps ONE session; the
+     * other is never placed and its grant is revoked, so nothing is orphaned:
+     * no session nobody holds, no subject tracked for it, no grant left live.
+     */
+    @Test
+    void concurrencyTwoFinishesInANewBrowserKeepOneSession() throws Exception {
+        for (int round = 0; round < 5; round++) {
+            String first = "twinA" + round;
+            String second = "twinB" + round;
+            Browser browser = new Browser();
+            String callbackA = approve(browser, first);
+            Browser inFlightA = browser.snapshot();
+            String callbackB = approve(browser, second);
+            CyclicBarrier barrier = new CyclicBarrier(2);
+            Future<HttpResponse<String>> a = pool.submit(() -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                return inFlightA.send(HttpRequest.newBuilder(URI.create(callbackA)));
+            });
+            Future<HttpResponse<String>> b = pool.submit(() -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                return browser.send(HttpRequest.newBuilder(URI.create(callbackB)));
+            });
+            HttpResponse<String> ra = a.get(30, TimeUnit.SECONDS);
+            HttpResponse<String> rb = b.get(30, TimeUnit.SECONDS);
+            assertEquals(303, ra.statusCode(), ra.body());
+            assertEquals(303, rb.statusCode(), rb.body());
+            boolean aPlaced = setsSession(ra);
+            boolean bPlaced = setsSession(rb);
+            assertTrue(aPlaced ^ bPlaced, "round " + round + ": exactly one of the two finishes may give the browser a session");
+            String winner = aPlaced ? first : second;
+            String loser = aPlaced ? second : first;
+            assertEquals(1, sessionsOf(winner), "round " + round);
+            assertEquals(0, sessionsOf(loser), "round " + round + ": the other finish left a session nobody holds");
+            assertTrue(revoked.contains("/grant/" + grantOf.get(loser)), "round " + round + ": the discarded sign-in's grant was not revoked");
+            assertFalse(revoked.contains("/grant/" + grantOf.get(winner)), "round " + round + ": the kept sign-in's grant was revoked");
+            awaitSubject(winner);
+            synchronized (subjects) {
+                assertFalse(subjects.contains(loser), "round " + round + ": the discarded sign-in is tracked");
+            }
+            Browser holder = aPlaced ? inFlightA : browser;
+            assertEquals(winner, subject(holder));
+        }
+    }
+
+    /** Signing in again in a browser that has a session ends that session: one browser, one session. */
+    @Test
+    void concurrencySigningInAgainEndsTheOldSession() throws Exception {
+        Browser browser = new Browser();
+        assertEquals("again1", signIn(browser, "again1"));
+        assertEquals("again2", signIn(browser, "again2"));
+        assertEquals(0, sessionsOf("again1"), "the browser's earlier session was left behind");
+        assertEquals(1, sessionsOf("again2"));
+        assertTrue(revoked.contains("/grant/" + grantOf.get("again1")), "the earlier session's grant was not revoked");
+    }
+
+    private static boolean setsSession(HttpResponse<String> response) {
+        for (String set : response.headers().allValues("Set-Cookie")) if (set.startsWith("gsid=") && !set.startsWith("gsid=;")) return true;
+        return false;
+    }
+
+    private static long sessionsOf(String person) {
+        return Demo.SESSIONS.values().stream().filter(one -> one.person() != null && person.equals(one.person().sub)).count();
+    }
+
+    private static void awaitSubject(String person) throws InterruptedException {
+        // The kept session is tracked just after its response is written.
+        for (int i = 0; i < 100; i++) {
+            synchronized (subjects) {
+                if (subjects.contains(person)) return;
+            }
+            Thread.sleep(50);
+        }
+        throw new AssertionError(person + " was never added as a stream subject");
+    }
+
+    /** Starts a sign-in in this browser and has the person approve it; returns the callback URL, not yet followed. */
+    private static String approve(Browser browser, String person) throws Exception {
+        HttpResponse<String> login = browser.send(HttpRequest.newBuilder(URI.create(demoBase + "/login")));
+        assertEquals(302, login.statusCode(), login.body());
+        String approve = login.headers().firstValue("Location").orElseThrow()
+                + "?user=" + URLEncoder.encode(person, StandardCharsets.UTF_8)
+                + "&finish=" + URLEncoder.encode(demoBase + "/callback", StandardCharsets.UTF_8);
+        HttpResponse<String> back = browser.send(HttpRequest.newBuilder(URI.create(approve)));
+        assertEquals(302, back.statusCode());
+        return back.headers().firstValue("Location").orElseThrow();
     }
 
     private static Subject.Person person(String sub, String email) {
@@ -187,6 +282,17 @@ class ConcurrencyDemoTest {
     static final class Browser {
         private final HttpClient http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
         private final Map<String, String> jar = new LinkedHashMap<>();
+
+        /** The same browser's cookies at this moment: a request already in flight carries these. */
+        Browser snapshot() {
+            Browser copy = new Browser();
+            copy.jar.putAll(jar);
+            return copy;
+        }
+
+        String cookie(String name) {
+            return jar.get(name);
+        }
 
         HttpResponse<String> send(HttpRequest.Builder request) throws Exception {
             if (request.build().uri().toString().startsWith(demoBase) && !jar.isEmpty()) {
@@ -255,6 +361,7 @@ class ConcurrencyDemoTest {
                 Thread.sleep(CONTINUE_DELAY_MS);
                 String ref = String.valueOf(Json.map(Json.parse(text)).get("interact_ref"));
                 String person = ref.substring(4, ref.lastIndexOf('-'));
+                grantOf.put(person, n);
                 Map<String, Object> body = new LinkedHashMap<>();
                 body.put("access_token", Map.of("value", "access-" + person, "access", List.of("ssf.read"), "expires_in", 3600));
                 body.put("continue", Map.of("uri", asBase + "/grant/" + n, "access_token", Map.of("value", "cont-next-" + n)));
@@ -263,13 +370,25 @@ class ConcurrencyDemoTest {
                 return;
             }
             if ("DELETE".equals(method)) {
+                revoked.add(path);
                 exchange.sendResponseHeaders(204, -1);
                 exchange.close();
                 return;
             }
             if ("/.well-known/ssf-configuration".equals(path)) {
                 send(exchange, 200, Json.dumps(Map.of("issuer", asBase, "jwks_uri", asBase + "/jwks", "configuration_endpoint", asBase + "/ssf/stream",
-                        "delivery_methods_supported", List.of("urn:ietf:rfc:8936"))));
+                        "delivery_methods_supported", List.of("urn:ietf:rfc:8936"),
+                        "add_subject_endpoint", asBase + "/ssf/subjects/add", "remove_subject_endpoint", asBase + "/ssf/subjects/remove")));
+                return;
+            }
+            if (path.startsWith("/ssf/subjects/")) {
+                Object sub = Json.map(Json.map(Json.parse(text)).get("subject")).get("sub");
+                synchronized (subjects) {
+                    if (path.endsWith("/add")) subjects.add(String.valueOf(sub));
+                    else subjects.remove(String.valueOf(sub));
+                }
+                exchange.sendResponseHeaders(204, -1);
+                exchange.close();
                 return;
             }
             if ("/jwks".equals(path)) {

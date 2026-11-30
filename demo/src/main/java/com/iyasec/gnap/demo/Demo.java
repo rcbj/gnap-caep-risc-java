@@ -51,7 +51,9 @@ import java.util.concurrent.Executors;
  * the server listens. The Shared Signals receiver authenticates with this
  * client's own grant, never with a person's. A session-revoked event ends only
  * the sessions of the person or email it names. Every signed-in user sees every
- * event in the live list.
+ * event in the live list. A browser holds one session: a sign-in that finishes
+ * while another of the same browser's finishes is revoked rather than placed,
+ * and a new sign-in ends the session the browser already had.
  */
 public final class Demo {
     private static final Path HERE = Path.of("demo");
@@ -66,6 +68,14 @@ public final class Demo {
     /** Set by {@link #serve} from the public URL: the cookies carry Secure on https. */
     private static volatile boolean secureCookies;
     static final Map<String, Session> SESSIONS = new ConcurrentHashMap<>();
+    /**
+     * The one session each browser's sign-in flow placed, by flow id. A
+     * browser's sign-ins share a flow (the gpending cookie carries it from one
+     * /login to the next), so when two of them finish at once only the first
+     * places a session; the other's grant is revoked. An entry lives exactly as
+     * long as its session.
+     */
+    static final Map<String, String> FLOWS = new ConcurrentHashMap<>();
     private static final List<Map<String, String>> LIVE_EVENTS = new CopyOnWriteArrayList<>();
     private static volatile String receiverState = "";
 
@@ -234,10 +244,7 @@ public final class Demo {
             if (who == null) continue;
             boolean same = (person != null && !person.isBlank() && person.equals(who.sub))
                     || (email != null && !email.isBlank() && who.email != null && email.equalsIgnoreCase(who.email));
-            if (same && SESSIONS.remove(entry.getKey(), entry.getValue())) {
-                untrack(entry.getKey());
-                ended++;
-            }
+            if (same && endSession(entry.getKey(), entry.getValue(), false)) ended++;
         }
         return ended;
     }
@@ -329,12 +336,21 @@ public final class Demo {
 
     private static void login(HttpExchange exchange, Path config, int port, String publicUrl, boolean given) throws Exception {
         try {
-            GnapClient.GrantResult started = client(config, port, publicUrl, given).requestGrant();
+            GnapClient client = client(config, port, publicUrl, given);
+            // This browser's sign-in flow: kept from an earlier /login of the
+            // same browser that has not finished, else new.
+            Map<String, Object> earlier = Json.map(unseal(cookie(exchange, "gpending")));
+            String flow = earlier != null && earlier.get("flow") instanceof String text && !text.isBlank() ? text : Json.b64url(random(18));
+            GnapClient.GrantResult started = client.requestGrant();
             if (started.grant != null) {
-                place(exchange, started.grant, null);
+                place(exchange, client, started.grant, flow, null);
                 return;
             }
-            String cookie = "gpending=" + seal(Json.obj("ids", List.of(started.pending.id))) + "; Path=/callback; Max-Age=600; HttpOnly; SameSite=Lax" + secure();
+            List<String> ids = new ArrayList<>();
+            if (earlier != null && earlier.get("ids") instanceof List<?> list) for (Object item : list) ids.add(String.valueOf(item));
+            ids.add(started.pending.id);
+            while (ids.size() > 5) ids.remove(0);
+            String cookie = "gpending=" + seal(Json.obj("flow", flow, "ids", ids)) + "; Path=/; Max-Age=600; HttpOnly; SameSite=Lax" + secure();
             exchange.getResponseHeaders().add("Location", started.redirectUrl);
             exchange.getResponseHeaders().add("Cache-Control", "no-store");
             write(exchange, 302, new byte[0], "text/plain", cookie);
@@ -348,13 +364,15 @@ public final class Demo {
         Map<String, Object> pending = Json.map(unseal(cookie(exchange, "gpending")));
         List<String> ids = new ArrayList<>();
         if (pending != null && pending.get("ids") instanceof List<?> list) for (Object item : list) ids.add(String.valueOf(item));
-        String clear = "gpending=; Path=/callback; Max-Age=0; HttpOnly; SameSite=Lax" + secure();
+        String flow = pending != null && pending.get("flow") instanceof String text && !text.isBlank() ? text : Json.b64url(random(18));
+        String clear = "gpending=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax" + secure();
         try {
             Map<String, String> query = query(exchange.getRequestURI().getRawQuery());
-            GnapClient.Finished done = client(config, port, publicUrl, given).finishRedirect(query, ids);
+            GnapClient client = client(config, port, publicUrl, given);
+            GnapClient.Finished done = client.finishRedirect(query, ids);
             if (done.grant.subject == null) throw new GnapError("validation", "the grant has no subject");
-            String id = place(exchange, done.grant, clear);
-            watch(id, done.grant, config);
+            String id = place(exchange, client, done.grant, flow, clear);
+            if (id != null) watch(id, done.grant, config);
         } catch (Exception err) {
             Caught.error(err);
             write(exchange, 400, page("Sign-in failed", "<h1>Sign-in failed</h1><p>" + esc(err.getMessage()) + "</p>").getBytes(StandardCharsets.UTF_8), "text/html; charset=utf-8", clear);
@@ -365,14 +383,8 @@ public final class Demo {
         Map<String, Object> opened = Json.map(unseal(cookie(exchange, "gsid")));
         if (opened != null) {
             String id = String.valueOf(opened.get("id"));
-            Session session = SESSIONS.remove(id);
-            if (session != null && session.grant != null) {
-                untrack(id);
-                GnapClient client = gnap;
-                try { if (client != null) client.revoke(session.grant); } catch (Exception ignored) {
-                    Caught.error(ignored);
-                }
-            }
+            Session session = SESSIONS.get(id);
+            if (session != null) endSession(id, session, true);
         }
         exchange.getResponseHeaders().add("Location", "/");
         write(exchange, 303, new byte[0], "text/plain", "gsid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax" + secure());
@@ -391,14 +403,55 @@ public final class Demo {
         }
     }
 
-    private static String place(HttpExchange exchange, GnapClient.Grant grant, String extra) throws Exception {
+    /**
+     * Gives the browser the session of a finished sign-in, keeping it to ONE
+     * session. When another sign-in of the same flow already placed a session
+     * (two finishing at once), this grant is revoked and nothing is placed: the
+     * browser keeps that one. Otherwise the new session replaces the one the
+     * browser already had, which is ended and its grant revoked. Returns the new
+     * session id, or null when this sign-in was the one discarded.
+     */
+    private static String place(HttpExchange exchange, GnapClient client, GnapClient.Grant grant, String flow, String extra) throws Exception {
         String id = Json.b64url(random(18));
-        SESSIONS.put(id, new Session(grant.subject, grant));
         exchange.getResponseHeaders().add("Location", "/");
-        exchange.getResponseHeaders().add("Set-Cookie", "gsid=" + seal(Json.obj("id", id)) + "; Path=/; HttpOnly; SameSite=Lax" + secure());
         if (extra != null) exchange.getResponseHeaders().add("Set-Cookie", extra);
+        if (FLOWS.putIfAbsent(flow, id) != null) {
+            revoke(client, grant);
+            write(exchange, 303, new byte[0], "text/plain", null);
+            return null;
+        }
+        SESSIONS.put(id, new Session(grant.subject, grant, flow));
+        Map<String, Object> opened = Json.map(unseal(cookie(exchange, "gsid")));
+        if (opened != null) {
+            String prior = String.valueOf(opened.get("id"));
+            Session replaced = SESSIONS.get(prior);
+            if (replaced != null && !prior.equals(id)) endSession(prior, replaced, true);
+        }
+        exchange.getResponseHeaders().add("Set-Cookie", "gsid=" + seal(Json.obj("id", id)) + "; Path=/; HttpOnly; SameSite=Lax" + secure());
         write(exchange, 303, new byte[0], "text/plain", null);
         return id;
+    }
+
+    /**
+     * Ends one session: removed, its flow freed, untracked from the Shared
+     * Signals receiver and, when {@code revoke}, its grant revoked. False when
+     * it had already ended.
+     */
+    static boolean endSession(String id, Session session, boolean revoke) {
+        if (!SESSIONS.remove(id, session)) return false;
+        if (session.flow() != null) FLOWS.remove(session.flow(), id);
+        untrack(id);
+        if (revoke) revoke(gnap, session.grant());
+        return true;
+    }
+
+    private static void revoke(GnapClient client, GnapClient.Grant grant) {
+        if (client == null || grant == null || grant.continuation == null) return;
+        try {
+            client.revoke(grant);
+        } catch (Exception ignored) {
+            Caught.error(ignored);
+        }
     }
 
     private static String secure() {
@@ -545,7 +598,13 @@ public final class Demo {
                 receiverState = "not running: the receiver's client grant was refused: " + err.getMessage();
                 return null;
             }
-            SignalsReceiver created = new SignalsReceiver(transmitter, (ids, event) -> { for (String id : ids) SESSIONS.remove(id); }, client.tls(),
+            SignalsReceiver created = new SignalsReceiver(transmitter, (ids, event) -> {
+                // The receiver untracks these itself; drop the sessions and free their flows.
+                for (String id : ids) {
+                    Session ended = SESSIONS.remove(id);
+                    if (ended != null && ended.flow() != null) FLOWS.remove(ended.flow(), id);
+                }
+            }, client.tls(),
                     request -> receiverHeaders(client, request), interval);
             created.on("*", Demo::rememberEvent);
             created.setAddSubjects(client.config().addSubjects);
@@ -729,5 +788,5 @@ public final class Demo {
         return bytes;
     }
 
-    record Session(Subject.Person person, GnapClient.Grant grant) {}
+    record Session(Subject.Person person, GnapClient.Grant grant, String flow) {}
 }
