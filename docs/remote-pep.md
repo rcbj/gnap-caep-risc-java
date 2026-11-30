@@ -201,7 +201,7 @@ The receiver also adds each signed-in person (Add Subject at sign-in, Remove Sub
 
 ## Operate it
 
-- **Health.** `gnap.pep().status()` reports whether the PEP is registered and running, whether it holds a policy, its decision counters and its current problems. It holds no secret, so it is safe on a health page. This demo does not put that document on `GET /live-status` or on a `/pep-status` route.
+- **Health.** `gnap.pep().status()` reports whether the PEP is registered and running, whether it holds a policy, its decision counters and its current problems. It holds no secret, so it is safe on a health page. This demo puts that summary on `GET /live-status` (`pep.registered`, `pep.holdsPolicy`, `pep.mode`, `pep.eventsReceived`, `pep.syncToken`) and, for a signed-in browser, on `GET /pep-status` (`registered`, `policy.held`). Unsigned `/pep-status` is 401.
 - **In the console.** The PEP appears under **Protocols → XACML → Remote PEPs** with its kind (`embedded`), application, mode, protocol version and whether its stream carries policy-change events. The application's page lists the PEPs bound to it.
 - **Rotating the key.** Generate a new key, certify it with `issue-pep-credential`, and replace the file. The PEP reads the file again when it changes.
 - **Audit.** In `local` mode each decision becomes an audit row in iya-sts. In `central` mode iya-sts records its own.
@@ -222,7 +222,7 @@ The receiver also adds each signed-in person (Add Subject at sign-in, Remove Sub
 
 ## Test that central and local agree
 
-`iya-pep` holds the engine and its conformance corpus. This library does not ship `authzen_cases.json`, and `scripts/live_iya_sts.py` has no `--authzen`. `docker build --target test .` runs the GNAP wiring: the realm `pdpUrl` (and that it is not the origin of a realm URL), the subject id order, the shared-key refusal, `wantsEvents`, a `decideGrant` denial that does not ask the PDP, `ssf.addSubjects`, Add and Remove Subject, a reused stream gaining the policy event, and the opaque application subject. Those tests do not start a PEP against a PDP and do not compare `central` with `local`.
+`iya-pep` holds the engine and its conformance corpus. This library's unit tests read `authzen_cases.json`. `scripts/live_iya_sts.py` has no `--authzen`. `docker build --target test .` runs the GNAP wiring: the realm `pdpUrl` (and that it is not the origin of a realm URL), the subject id order, the shared-key refusal, `wantsEvents`, a `decideGrant` denial that does not ask the PDP, `ssf.addSubjects`, Add and Remove Subject, a reused stream gaining the policy event, and the opaque application subject. Those unit tests do not start a PEP against a PDP and do not compare `central` with `local`. The live `--pep` run does that comparison against iya-sts.
 
 ## The demo
 
@@ -231,7 +231,7 @@ With a `pep` section, the demo protects two routes. The status after a sign-in c
 - `/attribute-protected`, any method: `Access.of("read", "attribute-protected", "attr1")`.
 - `/orders/<id>`: `read` on GET and `write` on any other method, resource type `order`, id the path segment. The usual page is `/orders/42`.
 
-No sign-in is 401, `Sign in first`, with a link to `/login`. A Deny, an Unavailable decision, or a GNAP client that will not load is 403. The unloaded-client page says `No decision could be asked for: the GNAP client is not configured.` The reason on a decision page is `decision.why()`. Each of these responses sends `Cache-Control: no-store`. The home page links the two routes when `pep()` is non-null.
+No sign-in is 401, `Sign in first`, with a link to `/login`. A Deny, an Unavailable decision, or a GNAP client that will not load is 403. The unloaded-client page says `No decision could be asked for: the GNAP client is not configured.` The reason on a decision page is `decision.why()`. A Permit on `/attribute-protected` says `The PEP permitted it: your attr1 is abc123`. A Deny says `The PEP denied it`. A Permit on an order says `The PEP permitted read` (the page's text; the markup wraps the action in `code`). A Deny of a write says `The PEP denied <code>write</code> on order` and the id. Each of these responses sends `Cache-Control: no-store`. The home page links the two routes when `pep()` is non-null. A signed-in page's heading is `Signed in as` the account username (`uid`, else the assertion `username`, else `preferred_username`, else the email, else `sub`), and the top bar links both protected pages.
 
 One command sets it up:
 
@@ -241,13 +241,13 @@ ADMIN_API_CLIENT_SECRET=… python3 scripts/configure_iya_sts.py --config demo/g
 
 `--pep central` selects central. `--pep` with no mode is `local`. It registers the client, then does steps 2 to 6, gives the test user `attr1=abc123` when a test user is requested, and writes `pep` (`name`, `mode`, `assertionKey: generated/pep-key.pem`) into the configuration, keeping other members. `--dry-run` prints the plan, including the key path, and prints no secret. Run again to switch the mode: the account and the key are kept, and the script's own policy is written again.
 
-This demo does not draw a Policy enforcement tab, does not ship `pep.js`, and does not serve `GET /pep-status`. An application reads `gnap.pep().status()` itself.
+This demo does not draw a Policy enforcement tab and does not ship `pep.js`. It does serve `GET /pep-status` (JSON, signed in) and puts the same facts on `GET /live-status`. An application can still read `gnap.pep().status()` itself.
 
 ### Testing the protected pages
 
 - **Unit** (`docker build --target test .`): `PepTest`, `ConfigTest` and `SsfTest` cover the wiring listed above. They do not drive `/attribute-protected` or `/orders/42` through a `local` PEP holding the application's stored XACML.
-- **Live** (`python3 scripts/live_iya_sts.py --pep`, or `LIVE_PEP=1`): opt-in. The nightly run leaves it off, because iya-sts `main` lacks the embedded PEP. The script runs the install script with `--pep central`, mounts the PEP key, requires 401 on both pages before sign-in, then 200 on `GET /attribute-protected` and `GET /orders/42` and 403 on `POST /orders/42`. It does not add a denied user, switch the running demo to `local`, rewrite the policy and wait for `pep-policies-changed`, or compare iya-sts's stored XACML with a fixture.
-- **Browser.** This library has no Playwright UI run.
+- **Live** (`python3 scripts/live_iya_sts.py --pep`, or `LIVE_PEP=1`): opt-in. The nightly run leaves it off, because iya-sts `main` lacks the embedded PEP. The script runs the install script with `--pep central`, mounts the PEP key, requires 401 on both pages before sign-in, then 200 on `GET /attribute-protected` and `GET /orders/42` and 403 on `POST /orders/42`. It adds `gnap-demo-denied` with `attr1=not-abc123` (403 on `/attribute-protected`, 200 on GET `/orders/42`) and runs those checks in central, then again in local mode. Local mode must see the application's own policy flip to deny read because `pep-policies-changed` arrived on the stream. iya-sts's stored XACML is compared with `library/src/test/resources/demo_orders_policy.xml`.
+- **Browser** (`python3 scripts/live_iya_sts.py --ui`, or `LIVE_UI=1`): opt-in. It provisions `--pep local`, both test users, and runs `scripts/live_ui_browser.py` in the image's `ui-browser` stage. The allowed user gets 200 on both protected pages. The denied user, in a fresh browser context, gets 403 on `/attribute-protected` and 200 on GET `/orders/42`. POST `/orders/42` is 403 for both. Signed out, both pages are 401.
 
 ## See also
 
