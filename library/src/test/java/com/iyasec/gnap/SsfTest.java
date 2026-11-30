@@ -47,6 +47,9 @@ class SsfTest {
     static boolean subjectEndpoints;
     static int subjectStatus = 204;
     static final List<Map<String, Object>> subjectCalls = new ArrayList<>();
+    /** Set, a poll waits on it: a poll in flight. */
+    static volatile java.util.concurrent.CountDownLatch pollBlock;
+    static volatile java.util.concurrent.CountDownLatch pollEntered = new java.util.concurrent.CountDownLatch(0);
 
     @BeforeAll
     static void up() throws Exception {
@@ -142,6 +145,15 @@ class SsfTest {
                 return;
             }
             if (path.startsWith("/ssf/poll/")) {
+                java.util.concurrent.CountDownLatch block = pollBlock;
+                if (block != null) {
+                    pollEntered.countDown();
+                    try {
+                        block.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (InterruptedException err) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
                 Map<String, Object> body = Json.map(Json.parse(text.isBlank() ? "{}" : text));
                 if (body.get("ack") instanceof List<?> list) for (Object jti : list) {
                     acked.add(String.valueOf(jti));
@@ -334,6 +346,64 @@ class SsfTest {
             assertFalse(removedApplication);
             receiver.stop();
         } finally {
+            restoreTransmitter(savedStreams, savedCreated);
+        }
+    }
+
+    /**
+     * A poll in flight when {@code stop()} runs must not report the stream
+     * up after {@code stop()} reported it down. Rust joins the poll thread
+     * before it sets the PEP's event stream to down.
+     */
+    @Test
+    void stopWaitsForAPollInFlightAndLeavesThePepsStreamDown() throws Exception {
+        List<Map<String, Object>> savedStreams = new ArrayList<>(streams);
+        int savedCreated = created;
+        streams.clear();
+        Path dir = Files.createTempDirectory("gnap-pep-stop");
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        try {
+            X509Gen.KeyPairPem client = X509Gen.createSelfSigned("app");
+            X509Gen.KeyPairPem pepKey = X509Gen.createSelfSigned("pep");
+            Path keyFile = dir.resolve("pep.pem");
+            Files.writeString(keyFile, pepKey.privateKeyPem);
+            Map<String, Object> pep = new LinkedHashMap<>();
+            pep.put("name", "pep-stop");
+            pep.put("mode", "central");
+            pep.put("assertionKey", keyFile.toString());
+            pep.put("pdpUrl", "https://sts.example");
+            pep.put("permitCacheMs", 1000);
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("grantEndpoint", "https://sts.example/realm/acme/gnap");
+            body.put("application", "shop");
+            body.put("privateKey", client.privateKeyPem);
+            body.put("keyProof", "httpsig");
+            body.put("pep", pep);
+            Config.Resolved resolved = Config.resolve(body, dir);
+            SignalsReceiver receiver = new SignalsReceiver(base, (ids, event) -> { }, null,
+                    request -> Map.of("authorization", "GNAP app-token"), 50L);
+            receiver.usePep(resolved.pep);
+            receiver.start();
+            assertEquals(com.iyasec.pep.EventStream.REQUESTED, resolved.pep.status().eventStream);
+
+            pollEntered = new java.util.concurrent.CountDownLatch(1);
+            pollBlock = release;
+            assertTrue(pollEntered.await(10, java.util.concurrent.TimeUnit.SECONDS), "a scheduled poll reached the transmitter");
+            Thread stopper = new Thread(receiver::stop, "stopper");
+            stopper.start();
+            stopper.join(300);
+            assertTrue(stopper.isAlive(), "stop() waits for the poll in flight");
+            pollBlock = null;
+            release.countDown();
+            stopper.join(10_000);
+            assertFalse(stopper.isAlive());
+            Thread.sleep(200);
+            assertEquals(com.iyasec.pep.EventStream.DOWN, resolved.pep.status().eventStream);
+            receiver.pollOnce();
+            assertEquals(com.iyasec.pep.EventStream.DOWN, resolved.pep.status().eventStream, "a poll after stop() reports nothing");
+        } finally {
+            pollBlock = null;
+            release.countDown();
             restoreTransmitter(savedStreams, savedCreated);
         }
     }
