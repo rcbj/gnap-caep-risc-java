@@ -16,11 +16,11 @@ COPY demo/src demo/src
 COPY scripts scripts
 COPY demo/gnap.json demo/gnap.json
 # com.iyasec:iya-pep is not on Maven Central yet. Install commit
-# d2bbf5ee73a93ec3b2aeb01219fc093fbb41c645 into this image. A fetch that
+# 1bcff484fec3311e4320ff3cab296fecb02c3cb4 into this image. A fetch that
 # fails is left failed; do not retry.
 RUN git init /tmp/iya-pep-java \
  && git -C /tmp/iya-pep-java remote add origin https://github.com/rcbj/iya-pep-java.git \
- && git -C /tmp/iya-pep-java fetch --depth 1 origin d2bbf5ee73a93ec3b2aeb01219fc093fbb41c645 \
+ && git -C /tmp/iya-pep-java fetch --depth 1 origin 1bcff484fec3311e4320ff3cab296fecb02c3cb4 \
  && git -C /tmp/iya-pep-java checkout --detach FETCH_HEAD \
  && mvn -B -DskipTests -f /tmp/iya-pep-java/pom.xml install \
  && mvn -B test
@@ -37,7 +37,7 @@ COPY demo/src demo/src
 # is left failed; do not retry.
 RUN git init /tmp/iya-pep-java \
  && git -C /tmp/iya-pep-java remote add origin https://github.com/rcbj/iya-pep-java.git \
- && git -C /tmp/iya-pep-java fetch --depth 1 origin d2bbf5ee73a93ec3b2aeb01219fc093fbb41c645 \
+ && git -C /tmp/iya-pep-java fetch --depth 1 origin 1bcff484fec3311e4320ff3cab296fecb02c3cb4 \
  && git -C /tmp/iya-pep-java checkout --detach FETCH_HEAD \
  && mvn -B -DskipTests -f /tmp/iya-pep-java/pom.xml install \
  && mvn -B -DskipTests package
