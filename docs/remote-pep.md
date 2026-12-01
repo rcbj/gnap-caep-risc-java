@@ -251,7 +251,7 @@ ADMIN_API_CLIENT_SECRET=… python3 scripts/configure_iya_sts.py --config demo/g
 
 `--pep central` selects central. `--pep` with no mode is `local`. It registers the client, then does steps 2 to 6, and writes `pep` (`name`, `mode`, `assertionKey: generated/pep-key.pem`) into the configuration, keeping other members. With a test user (the default), with or without `--pep`, the script also defines the realm's custom attribute `attr1` (a second token, `admin:read admin:security`) and gives the user `attr1=abc123`, as the Rust library's does; the plan lists both calls. `--dry-run` prints the plan, including the key path, and prints no secret. Run again to switch the mode: the account and the key are kept, and the script's own policy is written again.
 
-This demo does not draw a Policy enforcement tab and does not ship `pep.js`. It does serve `GET /pep-status` (JSON, signed in) and puts the same facts on `GET /live-status`. An application can still read `gnap.pep().status()` itself.
+The signed-in home page has three tabs: **Identity**, **CAEP & RISC events**, and **Policy enforcement**. On the events tab the button is **Request verification event**. The policy tab is four collapsible panes: Decisions (how many, allowed, denied, unavailable, stopped by an obligation, and the mean and slowest time), Cached policy, The PEP, and Control plane. Denied counts refusals. With no PEP configured the tab says there is no policy enforcement point. The demo does not ship `pep.js`; the panes are drawn with the page. It serves `GET /pep-status` (JSON, signed in) and puts the same facts on `GET /live-status`. An application can still read `gnap.pep().status()` itself.
 
 ### Testing the protected pages
 

@@ -125,6 +125,8 @@ The client instance key is the key you generate, in both. The install script reg
 
 ## Demo
 
+The signed-in home page has three tabs: **Identity**, **CAEP & RISC events** (**Request verification event**), and **Policy enforcement** (four panes: Decisions, Cached policy, The PEP, and Control plane). [docs/remote-pep.md](docs/remote-pep.md) describes them.
+
 ```bash
 docker compose up --build
 ```
