@@ -207,7 +207,7 @@ class ClientTest {
         Started next = started(audience);
         String digest2 = finishHash(nonce(next), "ref-a");
         assertTrue(assertThrows(GnapError.class, () -> audience.finishRedirect(Map.of("hash", digest2, "interact_ref", "ref-a"), List.of(next.result.pending.id))).getMessage().contains("id_token is for"));
-        aud = "gnap-caep-risc-demo";
+        aud = "gnap-caep-risc-java-demo";
         issSub = "other-user";
         sub = "user-1";
         Started third = started(gnap);
@@ -218,7 +218,7 @@ class ClientTest {
     @Test
     void acceptsTheApplicationIdentifierAsTheAudience() {
         reset();
-        aud = "gnap-caep-risc-demo";
+        aud = "gnap-caep-risc-java-demo";
         sub = "user-2";
         GnapClient gnap = client("httpsig");
         Started started = started(gnap);
@@ -275,7 +275,7 @@ class ClientTest {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("grantEndpoint", base + "/gnap");
         body.put("idTokenIssuer", base);
-        body.put("application", "gnap-caep-risc-demo");
+        body.put("application", "gnap-caep-risc-java-demo");
         body.put("display", Map.of("name", "GNAP CAEP RISC demo", "uri", "http://127.0.0.1:3000/"));
         body.put("access", List.of("ssf.read", "ssf.manage"));
         body.put("subIdFormats", List.of("iss_sub", "account", "opaque"));
