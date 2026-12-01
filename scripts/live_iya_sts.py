@@ -346,7 +346,7 @@ def ensure_client_key(config_path):
         conf = Path(scratch) / "client.cnf"
         conf.write_text(
             "[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = ext\n"
-            "[dn]\nCN = gnap-caep-risc-demo\n"
+            "[dn]\nCN = gnap-caep-risc-java-demo\n"
             "[ext]\nbasicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature\n",
             encoding="utf-8",
         )

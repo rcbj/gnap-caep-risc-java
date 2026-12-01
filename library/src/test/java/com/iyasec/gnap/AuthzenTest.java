@@ -291,7 +291,7 @@ class AuthzenTest {
         section.put("assertionKey", file.toString());
         Map<String, Object> doc = new LinkedHashMap<>();
         doc.put("grantEndpoint", realm.realm() + "/gnap");
-        doc.put("application", "gnap-caep-risc-demo");
+        doc.put("application", "gnap-caep-risc-java-demo");
         doc.put("privateKey", clientKey.privateKeyPem);
         doc.put("keyProof", "httpsig");
         doc.put("allowInsecure", true);
