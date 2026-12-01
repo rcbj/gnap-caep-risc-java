@@ -50,10 +50,16 @@ class HomeTabsTest {
         status.put("allowed", 3);
         status.put("refused", 1);
         String panel = Demo.policyPanel(status);
-        assertTrue(panel.contains("<h2>Policy enforcement</h2><table class=\"facts\">"), panel);
-        assertTrue(panel.contains("<th>decisions</th><td>4</td>"), panel);
-        assertTrue(panel.contains("<th>allowed</th><td>3</td>"), panel);
-        assertTrue(panel.contains("<th>refused</th><td>1</td>"), panel);
+        assertTrue(panel.startsWith("<h2>Policy enforcement</h2><details class=\"card pane\" id=\"pep-decisions\" open>"), panel);
+        assertTrue(panel.contains("id=\"pep-decisions\""), panel);
+        assertTrue(panel.contains("id=\"pep-cached-policy\""), panel);
+        assertTrue(panel.contains("id=\"pep-the-pep\""), panel);
+        assertTrue(panel.contains("id=\"pep-control-plane\""), panel);
+        assertTrue(panel.contains("<th>Decisions</th><td>4</td>"), panel);
+        assertTrue(panel.contains("<th>Allowed</th><td>3</td>"), panel);
+        assertTrue(panel.contains("<th>Denied</th><td>1</td>"), panel);
+        assertTrue(panel.contains("<th>Policy set version</th>"), panel);
+        assertFalse(panel.contains("Permit cache"), panel);
         assertFalse(panel.contains("No policy enforcement point is configured."), panel);
     }
 
