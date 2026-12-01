@@ -165,6 +165,10 @@ public final class Demo {
             logout(exchange);
             return;
         }
+        if ("/signals/verify".equals(path) && "POST".equals(method)) {
+            verifySignal(exchange);
+            return;
+        }
         if ("/gnap/push".equals(path) && "POST".equals(method)) {
             push(exchange, config, port, publicUrl, given);
             return;
@@ -190,8 +194,9 @@ public final class Demo {
                 ? "<p><a href=\"/attribute-protected\">Attribute-protected</a> <a href=\"/orders/42\">Order 42</a></p>"
                 : "";
         if (session != null && session.person != null) {
-            String who = displayName(session.person);
-            write(exchange, 200, page("Signed in", "<h1>Signed in as " + esc(who) + "</h1>" + pages + "<form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>", session).getBytes(StandardCharsets.UTF_8), "text/html; charset=utf-8", null);
+            Map<String, String> asked = query(exchange.getRequestURI().getRawQuery());
+            String body = signedInDocument(displayName(session.person), pages, asked.get("tab"), asked.get("verify"), pepView(), List.copyOf(LIVE_EVENTS), receiverState);
+            write(exchange, 200, page("Signed in", body, session).getBytes(StandardCharsets.UTF_8), "text/html; charset=utf-8", null);
             return;
         }
         String problem = client == null ? "<p>The GNAP client is not configured yet: " + esc(gnapError == null ? "the key could not be read" : gnapError) + ". Generate the key at the privateKey path, then run scripts/configure_iya_sts.py.</p>" : "";
@@ -310,6 +315,132 @@ public final class Demo {
         }
         exchange.getResponseHeaders().set("Cache-Control", "no-store");
         write(exchange, 200, Json.dumps(body).getBytes(StandardCharsets.UTF_8), "application/json", null);
+    }
+
+    private static final List<String> PEP_KEYS = List.of(
+            "name", "mode", "application", "registered", "running", "holdsPolicy",
+            "policyCount", "syncToken", "eventStream", "eventsReceived",
+            "decisions", "allowed", "refused", "denied", "unavailable", "lastError", "error");
+
+    /**
+     * The signed-in home. {@code pages} is the protected-route links this demo
+     * already shows when a PEP is configured. {@code pep} is null when none is.
+     */
+    static String signedInDocument(String who, String pages, String tab, String verify, Map<String, Object> pep, List<Map<String, String>> events, String receiver) {
+        String active = "events".equals(tab) || "pep".equals(tab) ? tab : "identity";
+        List<Map<String, String>> recorded = events == null ? List.of() : events;
+        String panel = "events".equals(active) ? eventsPanel(recorded, receiver, verify)
+                : "pep".equals(active) ? policyPanel(pep) : "";
+        return "<h1>Signed in as " + esc(who) + "</h1>" + (pages == null ? "" : pages)
+                + tabs("", active, recorded.size())
+                + "<div role=\"tabpanel\" id=\"panel\" data-tab=\"" + active + "\">" + panel + "</div>"
+                + "<form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>";
+    }
+
+    static String tabs(String base, String active, int count) {
+        String root = base == null ? "" : base;
+        String shown = count <= 0 ? "" : String.valueOf(count);
+        return "<nav class=\"page-tabs\" role=\"tablist\" aria-label=\"Sections\">"
+                + tab(root, "identity", "Identity", active)
+                + tab(root, "events", "CAEP &amp; RISC events <span class=\"count\" id=\"signal-count\">" + shown + "</span>", active)
+                + tab(root, "pep", "Policy enforcement", active)
+                + "</nav>";
+    }
+
+    private static String tab(String base, String name, String label, String active) {
+        boolean on = name.equals(active);
+        String current = on ? " aria-current=\"page\"" : "";
+        return "<a class=\"page-tab\" role=\"tab\" href=\"" + base + "/?tab=" + name + "\" aria-selected=\"" + on + "\"" + current + ">" + label + "</a>";
+    }
+
+    static String eventsPanel(List<Map<String, String>> events, String state, String verify) {
+        StringBuilder items = new StringBuilder();
+        if (events != null) {
+            for (int i = events.size() - 1; i >= 0; i--) {
+                Map<String, String> event = events.get(i);
+                String type = event.get("type") == null ? "" : event.get("type");
+                String jti = event.get("jti") == null ? "" : event.get("jti");
+                items.append("<li class=\"log-item\"><p>").append(esc(type)).append("</p><p><small>jti ").append(esc(jti)).append("</small></p></li>");
+            }
+        }
+        String empty = items.length() == 0 ? "<p class=\"empty\">No CAEP or RISC event yet.</p>" : "";
+        return verifyNotice(verify)
+                + "<p><small>Shared Signals: " + esc(state == null ? "" : state) + "</small></p>"
+                + "<form method=\"post\" action=\"/signals/verify\" class=\"inline\" id=\"verify-form\"><button type=\"submit\">Request verification event</button></form>"
+                + "<ol class=\"log\" id=\"log\">" + items + "</ol>" + empty;
+    }
+
+    static String verifyNotice(String verify) {
+        if ("sent".equals(verify)) {
+            return "<p class=\"notice\">A verification event was requested; it appears below when the transmitter sends it.</p>";
+        }
+        if ("failed".equals(verify)) return "<p class=\"problem\">The transmitter refused the verification request.</p>";
+        return "";
+    }
+
+    /** {@link #pepSummary} plus the decision counts the status object keeps. Null when no PEP is configured. */
+    static Map<String, Object> pepView() {
+        GnapClient client = gnap;
+        Pep pep = client == null ? null : client.pep();
+        if (pep == null) return null;
+        try {
+            Status status = pep.status();
+            Map<String, Object> body = pepSummary(pep);
+            body.put("decisions", status.decisions);
+            body.put("allowed", status.allowed);
+            body.put("refused", status.refused);
+            return body;
+        } catch (RuntimeException err) {
+            Caught.warn(err);
+            return Map.of("error", "status could not be read");
+        }
+    }
+
+    static String policyPanel(Map<String, ?> status) {
+        if (status == null) return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
+        return "<h2>Policy enforcement</h2><table class=\"facts\">" + pepRows(status) + "</table>";
+    }
+
+    static String pepRows(Map<String, ?> status) {
+        StringBuilder rows = new StringBuilder();
+        for (String key : PEP_KEYS) {
+            if (status == null || !status.containsKey(key) || status.get(key) == null) continue;
+            rows.append("<tr><th>").append(esc(key)).append("</th><td>").append(esc(factText(status.get(key)))).append("</td></tr>");
+        }
+        return rows.toString();
+    }
+
+    static String factText(Object value) {
+        if (value instanceof Number number) {
+            double n = number.doubleValue();
+            if (!Double.isInfinite(n) && n == Math.rint(n)) return Long.toString(number.longValue());
+        }
+        return String.valueOf(value == null ? "" : value);
+    }
+
+    /** POST /signals/verify. The receiver's {@code verify} asks the transmitter; the browser comes back to the events tab. */
+    private static void verifySignal(HttpExchange exchange) throws Exception {
+        Session session = session(exchange);
+        if (session == null || session.person == null) {
+            exchange.getResponseHeaders().add("Location", "/");
+            exchange.getResponseHeaders().add("Cache-Control", "no-store");
+            write(exchange, 303, new byte[0], "text/plain", null);
+            return;
+        }
+        String outcome = "failed";
+        SignalsReceiver current = receiver;
+        if (current != null) {
+            try {
+                current.verify(Base64.getUrlEncoder().withoutPadding().encodeToString(random(12)));
+                outcome = "sent";
+            } catch (RuntimeException err) {
+                Caught.error(err);
+                System.out.println("ssf: verification request refused: " + err.getMessage());
+            }
+        }
+        exchange.getResponseHeaders().add("Location", "/?tab=events&verify=" + outcome);
+        exchange.getResponseHeaders().add("Cache-Control", "no-store");
+        write(exchange, 303, new byte[0], "text/plain", null);
     }
 
     private static String siteNav() {
@@ -662,6 +793,49 @@ public final class Demo {
             Caught.warn(err);
             return null;
         }
+    }
+
+    /**
+     * Stops the process-wide client and receiver and forgets them.
+     * {@link #serve} keeps the first client it built, so a later test with
+     * another configuration calls this first.
+     */
+    static void release() {
+        GnapClient client;
+        synchronized (CLIENT_LOCK) {
+            client = gnap;
+            gnap = null;
+            gnapError = null;
+        }
+        if (client != null && client.pep() != null) {
+            try {
+                client.pep().stop();
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+            }
+            try {
+                client.pep().close();
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+            }
+        }
+        SignalsReceiver current;
+        synchronized (RECEIVER_LOCK) {
+            current = receiver;
+            receiver = null;
+            receiverGrant = null;
+        }
+        if (current != null) {
+            try {
+                current.stop();
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+            }
+        }
+        SESSIONS.clear();
+        FLOWS.clear();
+        LIVE_EVENTS.clear();
+        receiverState = "";
     }
 
     private static Map<String, Object> readRaw(Path config, int port, String publicUrl, boolean given) throws IOException {
