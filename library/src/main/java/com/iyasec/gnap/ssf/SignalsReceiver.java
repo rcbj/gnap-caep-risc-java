@@ -5,15 +5,23 @@ package com.iyasec.gnap.ssf;
 
 import com.iyasec.gnap.Caught;
 import com.iyasec.gnap.Discovery;
+import com.iyasec.gnap.EmbeddedPep;
 import com.iyasec.gnap.GnapError;
 import com.iyasec.gnap.Http;
 import com.iyasec.gnap.Json;
+import com.iyasec.pep.EventStream;
+import com.iyasec.pep.Pep;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -24,7 +32,18 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 
-/** One Shared Signals poll stream (RFC 8936) for CAEP and RISC. */
+/**
+ * One Shared Signals poll stream (RFC 8936) for CAEP and RISC.
+ *
+ * <p>Thread safety: one receiver is shared by every request thread and its own
+ * poll thread. {@link #track} and {@link #untrack} may be called from any
+ * thread; Add Subject and Remove Subject are each one step under one lock, the
+ * check, the HTTP call and the record together, so concurrent sign-ins and
+ * sign-outs of one person leave the transmitter holding the subject exactly
+ * while a session of theirs is tracked. {@link #start} is atomic: concurrent
+ * callers start one stream and one poll loop. Configure it
+ * ({@link #setAddSubjects}, {@link #usePep}, {@link #on}) before {@link #start}.
+ */
 public final class SignalsReceiver {
     public static final String POLL = "urn:ietf:rfc:8936";
     private static final Pattern RETRY = Pattern.compile("publishes no|signing key|does not verify");
@@ -39,18 +58,32 @@ public final class SignalsReceiver {
     private final int maxEvents;
     private final BiConsumer<List<String>, Event> onEnd;
     private final SessionIndex.Memory index;
-    private final Map<String, List<Consumer<Event>>> handlers = new LinkedHashMap<>();
-    private Map<String, Object> config;
-    private Map<String, Object> stream;
-    private List<Map<String, Object>> keys = List.of();
-    private long keysAt;
+    /** Guarded by itself, held across each Add or Remove Subject call. */
+    private final Set<String> added = new LinkedHashSet<>();
+    private volatile boolean addSubjects = true;
+    private volatile Consumer<String> onError;
+    private volatile Pep pep;
+    /** Requested or Excluded, kept across a Down report so a later good poll restores it. */
+    private EventStream pepStreamState;
+    private final Map<String, List<Consumer<Event>>> handlers = new ConcurrentHashMap<>();
+    private volatile Map<String, Object> config;
+    private volatile Map<String, Object> stream;
+    private volatile List<Map<String, Object>> keys = List.of();
+    private volatile long keysAt;
+    /** Makes {@link #start} one step. */
+    private final Object startGate = new Object();
     private volatile boolean running;
     private final List<String> ack = new ArrayList<>();
     private final Map<String, Object> errs = new LinkedHashMap<>();
     private final Object gate = new Object();
     private CompletableFuture<Boolean> inflight;
+    /** How long {@link #stop} waits for a poll in flight. */
+    static final long STOP_WAIT_MS = 30_000;
+    /** Orders a poll's report to the PEP against {@link #stop}'s. */
+    private final Object pepGate = new Object();
     private ScheduledExecutorService scheduler;
-    private ScheduledFuture<?> timer;
+    private volatile ScheduledFuture<?> timer;
+    private volatile Thread pollThread;
 
     public SignalsReceiver(String transmitter, BiConsumer<List<String>, Event> onEnd, Map<String, Object> tls,
                            Function<Map<String, Object>, Map<String, String>> headers, Long pollIntervalMs) {
@@ -71,28 +104,123 @@ public final class SignalsReceiver {
     }
 
     public Map<String, Object> stream() { return stream; }
-    public void track(SessionIndex.Tracked session) { index.add(session); }
-    public void untrack(String localId) { index.remove(localId); }
+
+    /** Add and Remove Subject. Default true. Set before {@link #start}. */
+    public void setAddSubjects(boolean addSubjects) { this.addSubjects = addSubjects; }
+
+    /** A refusal or failure line. Without one, the line is printed. */
+    public void setOnError(Consumer<String> onError) { this.onError = onError; }
+
+    /**
+     * The embedded PEP whose policy events ride this stream. Call before
+     * {@link #start}. A PEP that does not want events (not local, and no
+     * Permit cache) is ignored.
+     */
+    public void usePep(Pep pep) {
+        if (pep == null || !EmbeddedPep.wantsEvents(pep)) {
+            this.pep = null;
+            return;
+        }
+        this.pep = pep;
+        if (!eventsRequested.contains(Pep.POLICIES_CHANGED_EVENT)) eventsRequested.add(Pep.POLICIES_CHANGED_EVENT);
+        on(Pep.POLICIES_CHANGED_EVENT, event -> {
+            try {
+                pep.onPolicyEvent(EmbeddedPep.toJson(event.payload));
+            } catch (Exception err) {
+                Caught.error(err);
+            }
+        });
+    }
+
+    public void track(SessionIndex.Tracked session) {
+        SessionIndex.Tracked replaced;
+        synchronized (index) {
+            replaced = index.get(session.localId);
+            index.add(session);
+        }
+        if (replaced != null) subjectGone(replaced);
+        subjectAdded(session);
+    }
+
+    public void untrack(String localId) {
+        SessionIndex.Tracked gone;
+        synchronized (index) {
+            gone = index.get(localId);
+            index.remove(localId);
+        }
+        if (gone != null) subjectGone(gone);
+    }
     public SignalsReceiver on(String type, Consumer<Event> handler) {
-        handlers.computeIfAbsent(type, key -> new ArrayList<>()).add(handler);
+        handlers.computeIfAbsent(type, key -> new CopyOnWriteArrayList<>()).add(handler);
         return this;
     }
 
     public void start() {
-        if (running) return;
-        config = discover();
-        jwks(true);
-        stream = ensureStream();
-        Object endpoint = delivery(stream).get("endpoint_url");
-        if (!(endpoint instanceof String)) throw new GnapError("ssf", "the stream has no poll endpoint_url");
-        running = true;
+        synchronized (startGate) {
+            if (running) return;
+            startNow();
+        }
         loop();
     }
 
+    private void startNow() {
+        config = discover();
+        jwks(true);
+        stream = ensureStream();
+        if (pep != null) {
+            Boolean delivered = carries(stream, "events_delivered");
+            Boolean requested = carries(stream, "events_requested");
+            boolean carried = delivered != null ? delivered : requested != null ? requested : true;
+            pepStreamState = carried ? EventStream.REQUESTED : EventStream.EXCLUDED;
+            notePep(pepStreamState);
+        }
+        Object endpoint = delivery(stream).get("endpoint_url");
+        if (!(endpoint instanceof String)) throw new GnapError("ssf", "the stream has no poll endpoint_url");
+        if (addSubjects && pep != null) {
+            String application = pep.config().application;
+            if (application != null && !application.isEmpty()) {
+                Map<String, Object> subject = new LinkedHashMap<>();
+                subject.put("format", "opaque");
+                subject.put("id", application);
+                addSubject(subject, "the application its PEP hears about");
+            }
+        }
+        List<SessionIndex.Tracked> tracked;
+        synchronized (index) {
+            tracked = index.snapshot();
+        }
+        for (SessionIndex.Tracked session : tracked) subjectAdded(session);
+        running = true;
+    }
+
+    /**
+     * Stops polling. A poll already in flight is waited for (up to
+     * {@link #STOP_WAIT_MS}) before the PEP is told the stream is down, as
+     * Rust joins its poll thread first; and a poll that finishes after this
+     * reports nothing, so the PEP is never left believing a stopped stream
+     * carries its events.
+     */
     public void stop() {
-        running = false;
+        ScheduledExecutorService stopping;
+        synchronized (pepGate) {
+            running = false;
+            stopping = scheduler;
+        }
         if (timer != null) timer.cancel(false);
-        if (scheduler != null) scheduler.shutdownNow();
+        if (stopping != null) {
+            stopping.shutdownNow();
+            if (Thread.currentThread() != pollThread) {
+                try {
+                    stopping.awaitTermination(STOP_WAIT_MS, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException err) {
+                    Caught.warn(err);
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+        synchronized (pepGate) {
+            notePep(EventStream.DOWN);
+        }
     }
 
     public boolean pollOnce() {
@@ -110,9 +238,14 @@ public final class SignalsReceiver {
         if (!owner) return join(future);
         try {
             boolean result = pollNow();
+            // Not after stop(): it has told the PEP the stream is down.
+            synchronized (pepGate) {
+                if (running) notePep(pepStreamState);
+            }
             future.complete(result);
             return result;
         } catch (RuntimeException err) {
+            notePep(EventStream.DOWN);
             Caught.error(err);
             future.completeExceptionally(err);
             throw err;
@@ -159,12 +292,16 @@ public final class SignalsReceiver {
             delay = Math.min(pollIntervalMs * 4, 60_000);
         }
         if (!running) return;
-        if (scheduler == null) scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
-            Thread thread = new Thread(runnable, "gnap-ssf");
-            thread.setDaemon(true);
-            return thread;
-        });
-        timer = scheduler.schedule(this::loop, delay, TimeUnit.MILLISECONDS);
+        synchronized (pepGate) {
+            if (!running) return;
+            if (scheduler == null || scheduler.isShutdown()) scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "gnap-ssf");
+                thread.setDaemon(true);
+                pollThread = thread;
+                return thread;
+            });
+            timer = scheduler.schedule(this::loop, delay, TimeUnit.MILLISECONDS);
+        }
     }
 
     private boolean pollNow() {
@@ -246,7 +383,17 @@ public final class SignalsReceiver {
                     Caught.error(err);
                     event.ended = false;
                 }
-                if (event.ended) for (String localId : sessions) index.remove(localId);
+                if (event.ended) {
+                    List<SessionIndex.Tracked> gone = new ArrayList<>();
+                    synchronized (index) {
+                        for (String localId : sessions) {
+                            SessionIndex.Tracked one = index.get(localId);
+                            if (one != null) gone.add(one);
+                            index.remove(localId);
+                        }
+                    }
+                    for (SessionIndex.Tracked one : gone) subjectGone(one);
+                }
             }
             List<Consumer<Event>> both = new ArrayList<>();
             if (handlers.get(entry.getKey()) != null) both.addAll(handlers.get(entry.getKey()));
@@ -313,7 +460,9 @@ public final class SignalsReceiver {
             if (all != null) {
                 for (Object item : all) {
                     Map<String, Object> one = Json.map(item);
-                    if (one != null && POLL.equals(delivery(one).get("method")) && one.get("stream_id") != null) return one;
+                    if (one != null && POLL.equals(delivery(one).get("method")) && one.get("stream_id") != null) {
+                        return withRequestedEvents(one, endpoint);
+                    }
                 }
             }
         } else if (listed.status != 404) {
@@ -389,4 +538,187 @@ public final class SignalsReceiver {
     }
 
     private record Reply(int status, Object body) {}
+
+    private void notePep(EventStream state) {
+        if (pep == null || state == null) return;
+        try {
+            pep.setEventStream(state);
+        } catch (RuntimeException err) {
+            Caught.warn(err);
+        }
+    }
+
+    /** True or false when {@code name} is an array; null when it is absent or not an array. */
+    private static Boolean carries(Map<String, Object> stream, String name) {
+        List<Object> list = Json.list(stream == null ? null : stream.get(name));
+        if (list == null) return null;
+        for (Object item : list) {
+            if (Pep.POLICIES_CHANGED_EVENT.equals(item instanceof String text ? text : null)) return true;
+        }
+        return false;
+    }
+
+    private Map<String, Object> subjectOf(SessionIndex.Tracked session) {
+        if (session.person != null && !session.person.isBlank()) {
+            Object issuer = config == null ? null : config.get("issuer");
+            if (!(issuer instanceof String iss) || iss.isBlank()) return null;
+            Map<String, Object> subject = new LinkedHashMap<>();
+            subject.put("format", "iss_sub");
+            subject.put("iss", iss);
+            subject.put("sub", session.person);
+            return subject;
+        }
+        if (session.email != null && !session.email.isBlank()) {
+            Map<String, Object> subject = new LinkedHashMap<>();
+            subject.put("format", "email");
+            subject.put("email", session.email.toLowerCase(Locale.ROOT));
+            return subject;
+        }
+        return null;
+    }
+
+    private String[] subjectEndpoint(String name) {
+        if (config == null || stream == null) return null;
+        Object endpoint = config.get(name);
+        Object streamId = stream.get("stream_id");
+        if (!(endpoint instanceof String url) || url.isEmpty()) return null;
+        if (!(streamId instanceof String id) || id.isEmpty()) return null;
+        return new String[] {url, id};
+    }
+
+    private void subjectAdded(SessionIndex.Tracked session) {
+        if (!addSubjects) return;
+        Map<String, Object> subject = subjectOf(session);
+        if (subject == null) return;
+        addSubject(subject, "a signed-in person");
+    }
+
+    private void addSubject(Map<String, Object> subject, String what) {
+        String[] where = subjectEndpoint("add_subject_endpoint");
+        if (where == null) return;
+        String key = Json.dumps(subject);
+        String line;
+        // One lock across the check, the call and the record: a concurrent
+        // Remove Subject for the same person cannot interleave with this one.
+        synchronized (added) {
+            if (added.contains(key)) return;
+            String format = subject.get("format") instanceof String text ? text : "";
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("stream_id", where[1]);
+            body.put("subject", subject);
+            body.put("verified", true);
+            try {
+                Reply reply = call("POST", where[0], body);
+                if (reply.status == 200 || reply.status == 201 || reply.status == 204) {
+                    added.add(key);
+                    return;
+                }
+                line = "ssf: Add Subject (" + format + ") for " + what + " on stream " + where[1] + " answered " + reply.status + ": " + clip(reply.body);
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+                line = "ssf: Add Subject (" + format + ") for " + what + " on stream " + where[1] + " failed: " + err.getMessage();
+            }
+        }
+        report(line);
+    }
+
+    private void subjectGone(SessionIndex.Tracked session) {
+        if (!addSubjects) return;
+        Map<String, Object> subject = subjectOf(session);
+        if (subject == null) return;
+        String key = Json.dumps(subject);
+        String line;
+        // The same lock as Add Subject, held across the index check, the call
+        // and the record. A session of this person tracked while it is held
+        // waits here, and then adds the subject back. Lock order: added, then
+        // index; nothing takes them the other way round.
+        synchronized (added) {
+            if (!added.contains(key)) return;
+            List<SessionIndex.Tracked> remaining;
+            synchronized (index) {
+                remaining = index.snapshot();
+            }
+            for (SessionIndex.Tracked other : remaining) {
+                Map<String, Object> theirs = subjectOf(other);
+                if (theirs != null && key.equals(Json.dumps(theirs))) return;
+            }
+            added.remove(key);
+            String[] where = subjectEndpoint("remove_subject_endpoint");
+            if (where == null) return;
+            String format = subject.get("format") instanceof String text ? text : "";
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("stream_id", where[1]);
+            body.put("subject", subject);
+            try {
+                Reply reply = call("POST", where[0], body);
+                if (reply.status == 200 || reply.status == 204) return;
+                line = "ssf: Remove Subject (" + format + ") for a signed-out person on stream " + where[1] + " answered " + reply.status + ": " + clip(reply.body);
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+                line = "ssf: Remove Subject (" + format + ") for a signed-out person on stream " + where[1] + " failed: " + err.getMessage();
+            }
+        }
+        report(line);
+    }
+
+    /**
+     * A reused stream can predate an event type this receiver asks for now.
+     * PATCH merges the missing types. A refusal is reported and the stream
+     * is kept; the receiver still starts.
+     */
+    private Map<String, Object> withRequestedEvents(Map<String, Object> stream, String endpoint) {
+        List<String> requested = stringList(stream.get("events_requested"));
+        if (requested == null) requested = stringList(stream.get("events_delivered"));
+        if (requested == null) return stream;
+        List<String> missing = new ArrayList<>();
+        for (String event : eventsRequested) if (!requested.contains(event)) missing.add(event);
+        if (missing.isEmpty()) return stream;
+        String streamId = stream.get("stream_id") instanceof String id ? id : "";
+        List<String> merged = new ArrayList<>(requested);
+        merged.addAll(missing);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("stream_id", streamId);
+        body.put("events_requested", merged);
+        String line;
+        try {
+            Reply reply = call("PATCH", endpoint, body);
+            Map<String, Object> updated = Json.map(reply.body);
+            if (reply.status == 200 && updated != null && streamId.equals(updated.get("stream_id"))) {
+                if (!updated.containsKey("delivery") && stream.get("delivery") != null) updated.put("delivery", stream.get("delivery"));
+                return updated;
+            }
+            line = "ssf: adding " + String.join(", ", missing) + " to stream " + streamId + " answered " + reply.status + ": " + clip(reply.body);
+        } catch (RuntimeException err) {
+            Caught.warn(err);
+            line = "ssf: adding " + String.join(", ", missing) + " to stream " + streamId + " failed: " + err.getMessage();
+        }
+        report(line);
+        return stream;
+    }
+
+    private void report(String line) {
+        if (onError != null) {
+            try {
+                onError.accept(line);
+            } catch (RuntimeException err) {
+                Caught.error(err);
+            }
+            return;
+        }
+        System.out.println(line);
+    }
+
+    private static String clip(Object body) {
+        String text = body == null ? "" : body instanceof String value ? value : Json.dumps(body);
+        return text.length() > 300 ? text.substring(0, 300) : text;
+    }
+
+    /** The strings of a JSON array, or null when the value is not an array. */
+    private static List<String> stringList(Object value) {
+        List<Object> list = Json.list(value);
+        if (list == null) return null;
+        List<String> out = new ArrayList<>();
+        for (Object item : list) if (item instanceof String text) out.add(text);
+        return out;
+    }
 }

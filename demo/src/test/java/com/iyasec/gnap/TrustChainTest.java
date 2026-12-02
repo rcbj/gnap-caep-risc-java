@@ -195,7 +195,7 @@ class TrustChainTest {
         Path demo = demoDir("library");
         String url = origin + "/gnap";
         Files.createDirectories(demo.resolve("generated"));
-        X509Gen.KeyPairPem client = X509Gen.createSelfSigned("gnap-caep-risc-demo");
+        X509Gen.KeyPairPem client = X509Gen.createSelfSigned("gnap-caep-risc-java-demo");
         Files.writeString(demo.resolve("generated/client.key"), client.privateKeyPem);
         Files.writeString(demo.resolve("generated/client.crt"), client.certificatePem);
         // No tlsCa file yet: the JDK's trust store does not know this CA.

@@ -3,13 +3,19 @@
 
 package com.iyasec.gnap;
 
+import com.iyasec.pep.Access;
+import com.iyasec.pep.Decision;
+import com.iyasec.pep.Pep;
+
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -17,30 +23,51 @@ import java.util.Set;
 /**
  * Server-side GNAP client. The private key stays in this process. Tokens are key-bound.
  * Call {@link #fromFile}, {@link #requestGrant}, then {@link #finishRedirect}.
+ *
+ * <p>Thread safety: one instance is shared by every request thread. Grants in
+ * progress, the finishes already used and the revoked continuations are kept
+ * under locks; an interaction finish is claimed atomically before the
+ * continuation request, so it is continued once however many threads present
+ * it. The discovery document, the subject formats, the issuer's keys and the
+ * instance identifier are published immutably through volatile fields, and each
+ * is fetched once by a single flight. A {@link Grant} is a value held by one
+ * session; rotating it returns a new one.
  */
 public final class GnapClient {
     private static final Set<String> FRONT = Set.of("access_token", "id_token", "token", "value", "continue", "refresh_token");
+    /** How many revoked continuation URIs {@link #decideGrant} remembers. */
+    private static final int REVOKED_REMEMBERED = 10_000;
     private final Config.Resolved config;
-    private Map<String, Object> metadata;
-    private String instanceId;
-    private final List<String> subIdFormats;
-    private final List<String> assertionFormats;
-    private List<Map<String, Object>> jwks;
+    /** Guarded by itself. Insertion order is the eviction order. */
+    private final Set<String> revoked = new LinkedHashSet<>();
+    /** Unmodifiable once published; {@link #discoverLock} makes the fetch a single flight. */
+    private volatile Map<String, Object> metadata;
+    private volatile String instanceId;
+    /** Unmodifiable lists, replaced (never changed) by {@link #discover}. */
+    private volatile List<String> subIdFormats;
+    private volatile List<String> assertionFormats;
+    /** Unmodifiable once published; {@link #jwksLock} makes the fetch a single flight. */
+    private volatile List<Map<String, Object>> jwks;
+    private final Object discoverLock = new Object();
+    private final Object jwksLock = new Object();
+    /** Guarded by itself, as is {@link #used}: one lock for both. */
     private final Map<String, Pending> pending = new LinkedHashMap<>();
     private final Map<String, Boolean> used = new LinkedHashMap<>();
 
     private GnapClient(Config.Resolved config) {
         this.config = config;
-        this.subIdFormats = new ArrayList<>(config.subIdFormats);
-        this.assertionFormats = new ArrayList<>(config.assertionFormats);
+        this.subIdFormats = List.copyOf(config.subIdFormats);
+        this.assertionFormats = List.copyOf(config.assertionFormats);
     }
 
     public static GnapClient fromFile(String path) {
-        return new GnapClient(Config.readFile(path));
+        return create(Config.readFile(path));
     }
 
     public static GnapClient create(Config.Resolved config) {
-        return new GnapClient(config);
+        GnapClient client = new GnapClient(config);
+        client.startPep();
+        return client;
     }
 
     public static Config.Resolved resolve(Object raw, Path baseDir) {
@@ -50,6 +77,9 @@ public final class GnapClient {
     public Config.Resolved config() { return config; }
     public Keys.ClientKey key() { return config.key; }
     public String instanceId() { return instanceId; }
+
+    /** The embedded PEP, when the configuration has a {@code pep} section. */
+    public Pep pep() { return config.pep; }
 
     public Map<String, Object> tls() {
         Map<String, Object> out = new LinkedHashMap<>();
@@ -62,7 +92,16 @@ public final class GnapClient {
     }
 
     public Map<String, Object> discover() {
-        if (metadata != null) return metadata;
+        Map<String, Object> known = metadata;
+        if (known != null) return known;
+        synchronized (discoverLock) {
+            known = metadata;
+            if (known != null) return known;
+            return discoverNow();
+        }
+    }
+
+    private Map<String, Object> discoverNow() {
         Map<String, Object> found = Discovery.discoverGrantServer(config.grantEndpoint, tls());
         List<String> proofs = stringList(found.get("key_proofs_supported"));
         if (proofs != null && !proofs.contains(config.key.proof)) {
@@ -73,11 +112,12 @@ public final class GnapClient {
             throw new GnapError("discovery", "the grant server does not accept a " + config.finishMethod + " interaction finish");
         }
         List<String> sub = stringList(found.get("sub_id_formats_supported"));
-        if (sub != null) subIdFormats.removeIf(item -> !sub.contains(item));
+        if (sub != null) subIdFormats = subIdFormats.stream().filter(sub::contains).toList();
         List<String> assertions = stringList(found.get("assertion_formats_supported"));
-        if (assertions != null) assertionFormats.removeIf(item -> !assertions.contains(item));
-        metadata = found;
-        return found;
+        if (assertions != null) assertionFormats = assertionFormats.stream().filter(assertions::contains).toList();
+        Map<String, Object> published = Collections.unmodifiableMap(new LinkedHashMap<>(found));
+        metadata = published;
+        return published;
     }
 
     public GrantResult requestGrant() {
@@ -99,10 +139,12 @@ public final class GnapClient {
                     "start", config.interactionStart,
                     "finish", Json.obj("method", config.finishMethod, "uri", config.finishUri, "nonce", clientNonce)));
         }
-        if (subject && (!subIdFormats.isEmpty() || !assertionFormats.isEmpty())) {
+        List<String> subFormats = subIdFormats;
+        List<String> assertionKinds = assertionFormats;
+        if (subject && (!subFormats.isEmpty() || !assertionKinds.isEmpty())) {
             Map<String, Object> subjectBody = new LinkedHashMap<>();
-            if (!subIdFormats.isEmpty()) subjectBody.put("sub_id_formats", new ArrayList<>(subIdFormats));
-            if (!assertionFormats.isEmpty()) subjectBody.put("assertion_formats", new ArrayList<>(assertionFormats));
+            if (!subFormats.isEmpty()) subjectBody.put("sub_id_formats", new ArrayList<>(subFormats));
+            if (!assertionKinds.isEmpty()) subjectBody.put("assertion_formats", new ArrayList<>(assertionKinds));
             body.put("subject", subjectBody);
         }
         if (user != null) body.put("user", user);
@@ -120,6 +162,28 @@ public final class GnapClient {
             return new GrantResult(null, null, grant);
         }
         throw new GnapError("protocol", "the grant response has neither an interaction nor an access token");
+    }
+
+    /**
+     * A grant for this client acting on its own behalf (RFC 9635 section 1.6.3):
+     * no interaction, no subject and no user. A Shared Signals receiver
+     * authenticates with one, never with a person's grant. The authorization
+     * server must issue it directly; an answer that asks for an interaction is
+     * refused.
+     */
+    public Grant requestClientGrant(List<Object> access) {
+        discover();
+        List<Object> rights = access == null ? config.access : access;
+        if (rights == null || rights.isEmpty()) throw new GnapError("config", "access is required");
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("access_token", Json.obj("access", rights));
+        body.put("client", clientMember());
+        Object answer = signedJson("POST", config.grantEndpoint, body, null);
+        rememberInstance(answer);
+        if (!hasToken(answer)) {
+            throw new GnapError("protocol", "the authorization server did not issue a client grant without interaction");
+        }
+        return grantFrom(answer, null);
     }
 
     public Finished finishRedirect(Object query, Collection<String> allowedIds) {
@@ -180,6 +244,66 @@ public final class GnapClient {
         if (grant.continuation == null) throw new GnapError("protocol", "this grant has no continuation, so it cannot be revoked");
         checkSameOrigin(grant.continuation.uri, "continue.uri");
         signedJson("DELETE", grant.continuation.uri, null, grant.continuation.accessToken);
+        rememberRevoked(grant.continuation.uri);
+    }
+
+    /**
+     * Decides one access for the person a grant named. With no {@code pep}
+     * section the answer is unavailable: nothing here permits by default.
+     * This does not throw.
+     */
+    public Decision decide(Subject.Person person, Access access) {
+        if (person == null) return EmbeddedPep.deny("the grant names no subject");
+        if (config.pep == null) return EmbeddedPep.unavailable("no pep section is configured");
+        try {
+            return config.pep.decide(EmbeddedPep.subjectFor(person), access);
+        } catch (RuntimeException err) {
+            Caught.error(err);
+            String why = err.getMessage();
+            return EmbeddedPep.unavailable(why == null || why.isBlank() ? "the PEP could not decide" : why);
+        }
+    }
+
+    /**
+     * {@link #decide} for a grant's subject. A grant that has ended is denied
+     * without asking: no subject, one this client revoked, or one whose
+     * access token has expired. This does not throw.
+     */
+    public Decision decideGrant(Grant grant, Access access) {
+        if (grant == null || grant.subject == null) return EmbeddedPep.deny("the grant names no subject");
+        if (grant.continuation != null && isRevoked(grant.continuation.uri)) {
+            return EmbeddedPep.deny("the grant was revoked");
+        }
+        if (grant.expiresAt != null && grant.expiresAt <= System.currentTimeMillis()) {
+            return EmbeddedPep.deny("the grant's access token has expired");
+        }
+        return decide(grant.subject, access);
+    }
+
+    /** Records a continuation URI {@link #decideGrant} treats as revoked. Tests call this without HTTP. */
+    void rememberRevoked(String uri) {
+        if (uri == null || uri.isEmpty()) return;
+        synchronized (revoked) {
+            // Recording one again makes it the newest, as appending to a queue did.
+            revoked.remove(uri);
+            revoked.add(uri);
+            if (revoked.size() > REVOKED_REMEMBERED) {
+                var oldest = revoked.iterator();
+                oldest.next();
+                oldest.remove();
+            }
+        }
+    }
+
+    boolean isRevoked(String uri) {
+        synchronized (revoked) {
+            return revoked.contains(uri);
+        }
+    }
+
+    private void startPep() {
+        if (config.pep == null) return;
+        EmbeddedPep.start(config.pep);
     }
 
     public Grant ensureFresh(Grant grant, Long now) {
@@ -238,22 +362,34 @@ public final class GnapClient {
         held.createdAt = System.currentTimeMillis();
         held.instanceId = instanceId;
         held.expectedSub = expectedSub;
-        sweep();
-        pending.put(held.id, held);
+        synchronized (pending) {
+            sweep();
+            pending.put(held.id, held);
+        }
         return held;
     }
 
+    /**
+     * Finds the grant in progress a finish belongs to and CLAIMS it: the
+     * "already used" check, the record of the use and the removal of the
+     * pending grant are one step under the lock, taken before the
+     * continuation request, so only one caller ever continues a grant.
+     */
     private Pending match(String digest, String interactRef, Collection<String> allowedIds) {
-        if (used.containsKey(digest)) throw new GnapError("validation", "this interaction finish was already used");
-        for (Pending item : pending.values()) {
-            if (allowedIds != null && !allowedIds.contains(item.id)) continue;
-            String expected = Hashes.interactionHash(item.clientNonce, item.serverNonce, interactRef, item.grantEndpoint);
-            if (!Hashes.hashEqual(digest, expected)) continue;
-            if (System.currentTimeMillis() - item.createdAt > config.transactionTtlSec * 1000) {
+        synchronized (pending) {
+            if (used.containsKey(digest)) throw new GnapError("validation", "this interaction finish was already used");
+            for (Pending item : pending.values()) {
+                if (allowedIds != null && !allowedIds.contains(item.id)) continue;
+                String expected = Hashes.interactionHash(item.clientNonce, item.serverNonce, interactRef, item.grantEndpoint);
+                if (!Hashes.hashEqual(digest, expected)) continue;
                 pending.remove(item.id);
-                throw new GnapError("validation", "the approval took too long; start again");
+                if (System.currentTimeMillis() - item.createdAt > config.transactionTtlSec * 1000) {
+                    throw new GnapError("validation", "the approval took too long; start again");
+                }
+                used.put(digest, Boolean.TRUE);
+                if (used.size() > 1000) used.remove(used.keySet().iterator().next());
+                return item;
             }
-            return item;
         }
         throw new GnapError("validation", allowedIds != null
                 ? "this finish is not a sign-in this browser started"
@@ -261,9 +397,6 @@ public final class GnapClient {
     }
 
     private Finished finish(Pending item, String interactRef, String digest) {
-        pending.remove(item.id);
-        used.put(digest, Boolean.TRUE);
-        if (used.size() > 1000) used.remove(used.keySet().iterator().next());
         long due = item.continueNotBefore - System.currentTimeMillis();
         if (due > 0) {
             try {
@@ -473,7 +606,16 @@ public final class GnapClient {
     }
 
     private List<Map<String, Object>> idTokenKeys() {
-        if (jwks != null) return jwks;
+        List<Map<String, Object>> known = jwks;
+        if (known != null) return known;
+        synchronized (jwksLock) {
+            known = jwks;
+            if (known != null) return known;
+            return fetchIdTokenKeys();
+        }
+    }
+
+    private List<Map<String, Object>> fetchIdTokenKeys() {
         Map<String, Object> metadata = Discovery.discoverOpenId(config.idTokenIssuer, tls());
         Http.Answer answer = Http.send(String.valueOf(metadata.get("jwks_uri")), "GET", Map.of("accept", "application/json"), null, tls(), "discovery");
         Object parsed;
@@ -491,10 +633,12 @@ public final class GnapClient {
             Map<String, Object> one = Json.map(key);
             if (one != null) out.add(one);
         }
-        jwks = out;
-        return out;
+        List<Map<String, Object>> published = List.copyOf(out);
+        jwks = published;
+        return published;
     }
 
+    /** Called with the {@link #pending} lock held. */
     private void sweep() {
         long cutoff = System.currentTimeMillis() - config.transactionTtlSec * 1000;
         pending.entrySet().removeIf(entry -> entry.getValue().createdAt < cutoff);
