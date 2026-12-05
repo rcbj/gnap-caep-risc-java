@@ -19,6 +19,8 @@ class ConfigurePlanTest {
                 "sys.path.insert(0, 'scripts')",
                 "import configure_iya_sts as mod",
                 "files = mod.files_of('demo/gnap.json', 'http://127.0.0.1:3000')",
+                "fields = mod.application_fields(files, '{}', True)",
+                "assert fields['gnapSkipInteraction'] == 'TRUE', fields",
                 "plan = mod.plan_for(files, 'https://sts.example', 'gnap-demo-user', '{}')",
                 "attr = [c for c in plan if c['when'] == 'attribute']",
                 "assert [c['path'] for c in attr] == ['https://sts.example/admin-api/policies/define-person-attribute',",
