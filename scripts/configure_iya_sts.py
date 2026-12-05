@@ -279,6 +279,9 @@ def application_fields(files, key_json, include_key):
     fields["gnapFinishUri"] = [files["finishUri"]]
     fields["gnapInteractionStartModes"] = files["interactionStart"]
     fields["gnapBearerTokens"] = "FALSE"
+    # The stream is polled with the application's own client-only grant, and
+    # iya-sts issues one without interaction only when the application is marked this way.
+    fields["gnapSkipInteraction"] = "TRUE"
     if files.get("displayUri"):
         fields["gnapDisplayUri"] = files["displayUri"]
     fields["oauthAllowedScope"] = files["scopes"]
