@@ -12,7 +12,7 @@ credential-change and a session-revoked event, and requires the demo's
 --pep (or LIVE_PEP=1) is opt-in. It runs the install script with --pep central,
 mounts the PEP key, and checks /attribute-protected and /orders/42 before
 sign-in (401) and after (GET 200, POST /orders/42 403). A second user,
-gnap-demo-denied, has attr1=not-abc123: GET /attribute-protected is 200 for
+gnap-caep-risc-java-demo-denied, has attr1=not-abc123: GET /attribute-protected is 200 for
 the first user and 403 for that one, in central and then local mode. Local
 mode must apply a policy change that denies read, and the change must arrive
 as pep-policies-changed on the signal stream. The nightly run leaves --pep
@@ -80,7 +80,7 @@ PROFILE = {
     "configure": ["python3", "scripts/configure_iya_sts.py"],
     "config_file": "demo/gnap.json",
     "password_env": "GNAP_DEMO_USER_PASSWORD",
-    "test_user": "gnap-demo-user",
+    "test_user": "gnap-caep-risc-java-demo-user",
 }
 
 
@@ -757,7 +757,7 @@ from configure_iya_sts import (  # noqa: E402
 )
 
 PEP_LOCAL_CONFIG = "gnap.pep-local.json"
-DENIED_USER = "gnap-demo-denied"
+DENIED_USER = "gnap-caep-risc-java-demo-denied"
 DENIED_VALUE = "not-abc123"
 # The XACML iya-sts stores for orders_policy(). The catalogue id is urn:example:acr.
 POLICY_FIXTURE = ROOT / "library" / "src" / "test" / "resources" / "demo_orders_policy.xml"

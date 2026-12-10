@@ -53,8 +53,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * and the other user is refused only the attribute page.
  */
 class DemoFlowTest {
-    private static final String ALLOWED = "gnap-demo-user";
-    private static final String DENIED = "gnap-demo-denied";
+    private static final String ALLOWED = "gnap-caep-risc-java-demo-user";
+    private static final String DENIED = "gnap-caep-risc-java-demo-denied";
     private static final String APPLICATION = "gnap-caep-risc-java-demo";
     private static final String PEP = "pep-gnap-java";
     private static final String VERIFICATION = Events.VERIFICATION;

@@ -34,7 +34,7 @@ Register the GNAP client in iya-sts as usual; `scripts/configure_iya_sts.py` doe
 
 ### 2. Create the PEP's service account
 
-The PEP signs in as a service account of its own, never as a person or as the application. The demo's account is `pep-gnap-demo` (`--pep-name`):
+The PEP signs in as a service account of its own, never as a person or as the application. The demo's account is `pep-gnap-caep-risc-java-demo` (`--pep-name`):
 
 ```bash
 api users/create '{"username":"pep-orders","invent":false,
@@ -256,7 +256,7 @@ The signed-in home page has three tabs: **Identity**, **CAEP & RISC events**, an
 ### Testing the protected pages
 
 - **Unit** (`docker build --target test .`): `PepTest`, `ConfigTest` and `SsfTest` cover the wiring listed above. They do not drive `/attribute-protected` or `/orders/42` through a `local` PEP holding the application's stored XACML.
-- **Live** (`python3 scripts/live_iya_sts.py --pep`, or `LIVE_PEP=1`): opt-in. The nightly run leaves it off, because iya-sts `main` lacks the embedded PEP. The script runs the install script with `--pep central`, mounts the PEP key, requires 401 on both pages before sign-in, then 200 on `GET /attribute-protected` and `GET /orders/42` and 403 on `POST /orders/42`. It adds `gnap-demo-denied` with `attr1=not-abc123` (403 on `/attribute-protected`, 200 on GET `/orders/42`) and runs those checks in central, then again in local mode. Local mode must see the application's own policy flip to deny read because `pep-policies-changed` arrived on the stream. iya-sts's stored XACML is compared with `library/src/test/resources/demo_orders_policy.xml`.
+- **Live** (`python3 scripts/live_iya_sts.py --pep`, or `LIVE_PEP=1`): opt-in. The nightly run leaves it off, because iya-sts `main` lacks the embedded PEP. The script runs the install script with `--pep central`, mounts the PEP key, requires 401 on both pages before sign-in, then 200 on `GET /attribute-protected` and `GET /orders/42` and 403 on `POST /orders/42`. It adds `gnap-caep-risc-java-demo-denied` with `attr1=not-abc123` (403 on `/attribute-protected`, 200 on GET `/orders/42`) and runs those checks in central, then again in local mode. Local mode must see the application's own policy flip to deny read because `pep-policies-changed` arrived on the stream. iya-sts's stored XACML is compared with `library/src/test/resources/demo_orders_policy.xml`.
 - **Browser** (`python3 scripts/live_iya_sts.py --ui`, or `LIVE_UI=1`): opt-in. It provisions `--pep local`, both test users, and runs `scripts/live_ui_browser.py` in the image's `ui-browser` stage. The allowed user gets 200 on both protected pages. The denied user, in a fresh browser context, gets 403 on `/attribute-protected` and 200 on GET `/orders/42`. POST `/orders/42` is 403 for both. Signed out, both pages are 401.
 
 ## See also
