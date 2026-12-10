@@ -2,7 +2,7 @@
 
 # `docker build --target test` runs the suite in this image.
 # The demo image below does not run it.
-FROM maven:3.9-eclipse-temurin-26 AS test
+FROM maven:3.10.0-eclipse-temurin-27 AS test
 # TrustChainTest runs the install script's trust-chain code, which is Python.
 RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
@@ -18,7 +18,7 @@ COPY demo/gnap.json demo/gnap.json
 # other dependency.
 RUN mvn -B test
 
-FROM maven:3.9-eclipse-temurin-26 AS build
+FROM maven:3.10.0-eclipse-temurin-27 AS build
 WORKDIR /src
 COPY pom.xml .
 COPY library library
@@ -28,7 +28,7 @@ RUN mvn -B -DskipTests package
 
 # The browser of scripts/live_iya_sts.py --ui. Only that run builds this stage.
 # Playwright's image carries the Chromium this package version drives.
-FROM mcr.microsoft.com/playwright/python:v1.65.2-noble AS ui-browser
+FROM mcr.microsoft.com/playwright/python:v1.65.3-noble AS ui-browser
 RUN pip3 install --no-cache-dir --break-system-packages playwright==1.49.0
 WORKDIR /ui
 COPY scripts/live_ui_browser.py live_ui_browser.py
