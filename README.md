@@ -168,6 +168,21 @@ The demo image build copies that file into the image at `/app/demo/generated/idp
 
 The container entrypoint also refreshes the file from the provider at start (`com.iyasec.gnap.demo.TrustChain`), because a development iya-sts makes a new CA when it restarts. The refresh first verifies the provider against the file it already has (PKIX to one of its certificates, and the host name against the leaf), which covers a reissued listener certificate. Only when that file cannot verify the chain (no file yet, or a new CA) does it take the chain on first use: the presented chain must still verify up to the top certificate it presents and name the host, and the refresh prints the trust anchor's subject and SHA-256 fingerprint to compare with the Root CA on iya-sts's PKI page. A failed refresh keeps the file from the build. `TLS_CA_REFRESH=0` turns the refresh off. `python3 scripts/trust_chain.py --config demo/gnap.json` refreshes it by hand.
 
+## Signature algorithms
+
+Every Security Event Token and ID token is verified with a key from the published JWKS, chosen by `kid`, and the key must fit the algorithm: an `EC` key on the algorithm's curve, an `OKP` key on Ed25519 or Ed448, an `AKP` key (RFC 9964) whose `alg` is the algorithm. `none` is refused and so is HMAC.
+
+| Family | `alg` |
+|---|---|
+| RSA (2048 bits or more) | `RS256` `RS384` `RS512` `PS256` `PS384` `PS512` |
+| ECDSA (raw `r\|\|s`) | `ES256` `ES384` `ES512`, and `ES256K` (secp256k1, RFC 8812) |
+| EdDSA | `EdDSA` on Ed25519 or Ed448 (the key's `crv` decides, RFC 8037), and `Ed25519` |
+| ML-DSA (FIPS 204, RFC 9964) | `ML-DSA-44` `ML-DSA-65` `ML-DSA-87` |
+| SLH-DSA (FIPS 205) | `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s` |
+| Composite ML-DSA (draft-ietf-jose-pq-composite-sigs-07; both halves must verify) | `ML-DSA-44-ES256` `ML-DSA-65-ES256` `ML-DSA-65-ES384` `ML-DSA-87-ES384` `ML-DSA-44-Ed25519`, and from -03 `ML-DSA-65-Ed25519` `ML-DSA-87-Ed448`. The ECDSA composites read the -07 form (`0x04\|\|x\|\|y`, DER signature) and the -03 form (`x\|\|y`, `r\|\|s`) |
+
+RSA, ECDSA on the NIST curves and EdDSA run on the JDK. ES256K, ML-DSA, SLH-DSA and the composites run on Bouncy Castle's lightweight API (`org.bouncycastle:bcprov-jdk18on` 1.87, the MIT-style Bouncy Castle Licence), so no security provider is registered: the JDK no longer has secp256k1, has ML-DSA only from JDK 24 and without the context string composites need, and has no SLH-DSA, and this library's bytecode is 17. `JwsAlgorithms.ASYMMETRIC` is the list. The suite runs the interop vectors iya-sts signed (`library/src/test/resources/sig-interop-vectors`) and fails when a listed algorithm has no vector that verifies.
+
 ## Errors
 
 A caught exception is written to `java.lang.System.Logger` with its stack. The JDK sends that logger to `java.util.logging` unless the application installs a `System.LoggerFinder`. Where this library already threw `GnapError`, it still throws `GnapError`, and the caught exception is the cause.

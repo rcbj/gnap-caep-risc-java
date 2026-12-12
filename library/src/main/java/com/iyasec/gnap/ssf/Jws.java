@@ -6,7 +6,7 @@ package com.iyasec.gnap.ssf;
 import com.iyasec.gnap.Caught;
 import com.iyasec.gnap.GnapError;
 import com.iyasec.gnap.Json;
-import com.iyasec.gnap.Keys;
+import com.iyasec.gnap.JwsAlgorithms;
 
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
@@ -14,15 +14,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** Verify a Security Event Token or an ID token. The key is chosen by kid. none and HMAC are refused. */
+/**
+ * Verify a Security Event Token or an ID token. The key is chosen by kid and must fit the
+ * algorithm (JwsAlgorithms.keyFits). none and HMAC are refused.
+ */
 public final class Jws {
-    public static final List<String> ALGS = List.of(
-            "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA", "Ed25519");
-    private static final Map<String, String> KTY = Map.ofEntries(
-            Map.entry("RS256", "RSA"), Map.entry("RS384", "RSA"), Map.entry("RS512", "RSA"),
-            Map.entry("PS256", "RSA"), Map.entry("PS384", "RSA"), Map.entry("PS512", "RSA"),
-            Map.entry("ES256", "EC"), Map.entry("ES384", "EC"), Map.entry("ES512", "EC"),
-            Map.entry("EdDSA", "OKP"), Map.entry("Ed25519", "OKP"));
+    /** Every algorithm a Security Event Token or an ID token may be signed with (JwsAlgorithms.ASYMMETRIC). */
+    public static final List<String> ALGS = JwsAlgorithms.ASYMMETRIC;
 
     private Jws() {}
 
@@ -44,7 +42,7 @@ public final class Jws {
         }
         if (header == null || payload == null) throw new GnapError("signature", "the token's header or payload is not a JSON object");
         String alg = header.get("alg") == null ? "" : String.valueOf(header.get("alg"));
-        String kty = KTY.get(alg);
+        String kty = JwsAlgorithms.keyType(alg);
         if (kty == null) {
             throw new GnapError("signature", "the token is signed with " + (alg.isEmpty() ? "(no alg)" : alg) + ", which this client does not verify (" + String.join(", ", ALGS) + ")");
         }
@@ -53,7 +51,7 @@ public final class Jws {
         List<Map<String, Object>> candidates = new java.util.ArrayList<>();
         for (Map<String, Object> key : keys) {
             if (kid != null && !kid.equals(key.get("kid"))) continue;
-            if (!kty.equals(key.get("kty"))) continue;
+            if (!JwsAlgorithms.keyFits(key, alg)) continue;
             if (key.get("use") != null && !"sig".equals(key.get("use"))) continue;
             if (key.get("alg") != null && !alg.equals(key.get("alg"))) continue;
             candidates.add(key);
@@ -65,7 +63,7 @@ public final class Jws {
         byte[] data = (parts[0] + "." + parts[1]).getBytes(StandardCharsets.US_ASCII);
         byte[] signature = b64(parts[2], "signature");
         for (Map<String, Object> jwk : candidates) {
-            if (Keys.verify(Keys.publicKeyFromJwk(jwk), alg, data, signature)) {
+            if (JwsAlgorithms.verify(jwk, alg, data, signature)) {
                 Map<String, Object> out = new LinkedHashMap<>();
                 out.put("header", header);
                 out.put("payload", payload);
