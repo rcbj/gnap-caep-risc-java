@@ -41,6 +41,14 @@
       <version>10.11</version>
     </dependency>
     <dependency>
+      <!-- ML-DSA (with the context string composites need), SLH-DSA, secp256k1 and
+           SHAKE256 for JWS verification, through the lightweight API (no provider is
+           registered). Bouncy Castle Licence (MIT-style). -->
+      <groupId>org.bouncycastle</groupId>
+      <artifactId>bcprov-jdk18on</artifactId>
+      <version>1.87</version>
+    </dependency>
+    <dependency>
       <groupId>org.bouncycastle</groupId>
       <artifactId>bcpkix-jdk18on</artifactId>
       <version>1.87</version>
