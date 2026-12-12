@@ -170,18 +170,40 @@ The container entrypoint also refreshes the file from the provider at start (`co
 
 ## Signature algorithms
 
-Every Security Event Token and ID token is verified with a key from the published JWKS, chosen by `kid`, and the key must fit the algorithm: an `EC` key on the algorithm's curve, an `OKP` key on Ed25519 or Ed448, an `AKP` key (RFC 9964) whose `alg` is the algorithm. `none` is refused and so is HMAC.
+`JwsAlgorithms` verifies every signature iya-sts can put on what this library receives: the Security Event Tokens of the Shared Signals stream (`SignalsReceiver`) and the `id_token` assertion in a GNAP subject. Both go through `Jws.verify` (`com.iyasec.gnap.ssf.Jws`), which accepts exactly the algorithms in `JwsAlgorithms.ASYMMETRIC`:
 
-| Family | `alg` |
-|---|---|
-| RSA (2048 bits or more) | `RS256` `RS384` `RS512` `PS256` `PS384` `PS512` |
-| ECDSA (raw `r\|\|s`) | `ES256` `ES384` `ES512`, and `ES256K` (secp256k1, RFC 8812) |
-| EdDSA | `EdDSA` on Ed25519 or Ed448 (the key's `crv` decides, RFC 8037), and `Ed25519` |
-| ML-DSA (FIPS 204, RFC 9964) | `ML-DSA-44` `ML-DSA-65` `ML-DSA-87` |
-| SLH-DSA (FIPS 205) | `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s` |
-| Composite ML-DSA (draft-ietf-jose-pq-composite-sigs-07; both halves must verify) | `ML-DSA-44-ES256` `ML-DSA-65-ES256` `ML-DSA-65-ES384` `ML-DSA-87-ES384` `ML-DSA-44-Ed25519`, and from -03 `ML-DSA-65-Ed25519` `ML-DSA-87-Ed448`. The ECDSA composites read the -07 form (`0x04\|\|x\|\|y`, DER signature) and the -03 form (`x\|\|y`, `r\|\|s`) |
+| Algorithm | Kind | Verified on | Notes |
+|---|---|---|---|
+| `RS256` | RSA PKCS#1 v1.5, SHA-256 | SETs, ID token assertion | RSA key of 2048 bits or more |
+| `RS384` | RSA PKCS#1 v1.5, SHA-384 | SETs, ID token assertion | RSA key of 2048 bits or more |
+| `RS512` | RSA PKCS#1 v1.5, SHA-512 | SETs, ID token assertion | RSA key of 2048 bits or more |
+| `PS256` | RSA-PSS, SHA-256 | SETs, ID token assertion | RSA key of 2048 bits or more; salt = hash length |
+| `PS384` | RSA-PSS, SHA-384 | SETs, ID token assertion | RSA key of 2048 bits or more; salt = hash length |
+| `PS512` | RSA-PSS, SHA-512 | SETs, ID token assertion | RSA key of 2048 bits or more; salt = hash length |
+| `ES256` | ECDSA P-256, SHA-256 | SETs, ID token assertion | `EC` key, `crv` `P-256`; signature `r \|\| s` |
+| `ES384` | ECDSA P-384, SHA-384 | SETs, ID token assertion | `EC` key, `crv` `P-384`; signature `r \|\| s` |
+| `ES512` | ECDSA P-521, SHA-512 | SETs, ID token assertion | `EC` key, `crv` `P-521`; signature `r \|\| s` |
+| `ES256K` | ECDSA secp256k1, SHA-256 (RFC 8812) | SETs, ID token assertion | `EC` key, `crv` `secp256k1`; signature `r \|\| s` |
+| `EdDSA` | EdDSA (RFC 8037), Ed25519 and Ed448 | SETs, ID token assertion | `OKP` key; the key's `crv` decides, `Ed25519` or `Ed448` |
+| `Ed25519` | EdDSA Ed25519 (RFC 9864) | SETs, ID token assertion | `OKP` key with `crv` `Ed25519` only |
+| `ML-DSA-44` | ML-DSA (FIPS 204), pure, empty context | SETs, ID token assertion | `AKP` key (RFC 9964) whose `alg` is `ML-DSA-44`; registered in RFC 9964 |
+| `ML-DSA-65` | ML-DSA (FIPS 204), pure, empty context | SETs, ID token assertion | `AKP` key whose `alg` is `ML-DSA-65`; registered in RFC 9964 |
+| `ML-DSA-87` | ML-DSA (FIPS 204), pure, empty context | SETs, ID token assertion | `AKP` key whose `alg` is `ML-DSA-87`; registered in RFC 9964 |
+| `SLH-DSA-SHA2-128s` | SLH-DSA (FIPS 205), pure, empty context | SETs, ID token assertion | `AKP` key whose `alg` is `SLH-DSA-SHA2-128s`; JOSE post-quantum draft name |
+| `SLH-DSA-SHAKE-128s` | SLH-DSA (FIPS 205), pure, empty context | SETs, ID token assertion | `AKP` key whose `alg` is `SLH-DSA-SHAKE-128s`; JOSE post-quantum draft name |
+| `ML-DSA-44-ES256` | Composite ML-DSA-44 + ECDSA P-256 | SETs, ID token assertion | `AKP` key; draft-ietf-jose-pq-composite-sigs -03 and -07 name |
+| `ML-DSA-65-ES256` | Composite ML-DSA-65 + ECDSA P-256 | SETs, ID token assertion | `AKP` key; -03 and -07 name |
+| `ML-DSA-65-ES384` | Composite ML-DSA-65 + ECDSA P-384 | SETs, ID token assertion | `AKP` key; -07 name |
+| `ML-DSA-87-ES384` | Composite ML-DSA-87 + ECDSA P-384 | SETs, ID token assertion | `AKP` key; -03 and -07 name |
+| `ML-DSA-44-Ed25519` | Composite ML-DSA-44 + Ed25519 | SETs, ID token assertion | `AKP` key; -03 and -07 name |
+| `ML-DSA-65-Ed25519` | Composite ML-DSA-65 + Ed25519 | SETs, ID token assertion | `AKP` key; -03 name (dropped in -07) |
+| `ML-DSA-87-Ed448` | Composite ML-DSA-87 + Ed448 | SETs, ID token assertion | `AKP` key; -03 name (dropped in -07) |
 
-RSA, ECDSA on the NIST curves and EdDSA run on the JDK. ES256K, ML-DSA, SLH-DSA and the composites run on Bouncy Castle's lightweight API (`org.bouncycastle:bcprov-jdk18on` 1.87, the MIT-style Bouncy Castle Licence), so no security provider is registered: the JDK no longer has secp256k1, has ML-DSA only from JDK 24 and without the context string composites need, and has no SLH-DSA, and this library's bytecode is 17. `JwsAlgorithms.ASYMMETRIC` is the list. The suite runs the interop vectors iya-sts signed (`library/src/test/resources/sig-interop-vectors`) and fails when a listed algorithm has no vector that verifies.
+- **Composites** (draft-ietf-jose-pq-composite-sigs): both halves must verify, over `M' = Prefix || Label || 0x00 || PH(M)`. The ECDSA composites read both drafts' encodings: -07's `0x04 || x || y` key and DER signature, and -03's `x || y` key and `r || s` signature. `ML-DSA-65-Ed25519` and `ML-DSA-87-Ed448` are -03 names. Only `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` are registered JOSE names (RFC 9964); the SLH-DSA and composite names are draft names.
+- **Keys:** chosen by the header's `kid`; with no `kid`, every published key that fits is tried. A key must fit the algorithm (`JwsAlgorithms.keyFits`): its `kty`, an `EC` key's `crv`, an `OKP` key's `crv`, an `AKP` key's `alg`, and a key's own `alg` and `use`, when present, must agree. An RSA key under 2048 bits never verifies. The SET receiver fetches the JWKS once more when no key fits or none verifies.
+- **Refused:** `none`, `HS256`/`HS384`/`HS512` and every other name not in the table, and a header with `crit`.
+- **Runtime:** RSA, ECDSA on the NIST curves and EdDSA (Ed25519 and Ed448) run on the JDK. `ES256K`, ML-DSA, SLH-DSA, the composites' ML-DSA half and the SHAKE256 pre-hash run on Bouncy Castle's lightweight API, `org.bouncycastle:bcprov-jdk18on` 1.87 (Bouncy Castle Licence, MIT-style), so no security provider is registered: the JDK no longer has secp256k1, has ML-DSA only from JDK 24 and without the context string the composites need, and has no SLH-DSA. The bytecode is Java 17, so the library runs on Java 17 or later; the test image is `maven:3.10.0-eclipse-temurin-27`.
+- **Interop:** `SignatureVectorsTest` runs every vector in `library/src/test/resources/sig-interop-vectors` (made by iya-sts's own signer) through `Jws.verify`: every valid one verifies, every invalid one is refused, and `everyListedAlgorithmHasAPassingVector` fails if an algorithm in `JwsAlgorithms.ASYMMETRIC` has no passing vector. iya-sts never signs a JWS with the name `Ed25519`, so that row is proved with a key pair the test makes.
 
 ## Errors
 
