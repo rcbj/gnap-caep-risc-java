@@ -12,7 +12,7 @@ GnapClient.Finished done = gnap.finishRedirect(query, List.of(started.pending.id
 
 ## Signature algorithms
 
-`JwsAlgorithms` verifies every asymmetric JWS algorithm iya-sts signs: RS/PS/ES 256/384/512, ES256K, `EdDSA` on Ed25519 and Ed448 (the key's `crv` decides) and `Ed25519`, ML-DSA-44/65/87, SLH-DSA-SHA2-128s and SLH-DSA-SHAKE-128s, and the seven composite ML-DSA algorithms (-07 and -03 ECDSA encodings). The key must fit the algorithm (`keyFits`). RSA, NIST ECDSA and EdDSA are the JDK's; ES256K, ML-DSA (with the composite Label as context), SLH-DSA and SHAKE256 are Bouncy Castle's lightweight API (`bcprov-jdk18on`), no provider registered. `SignatureVectorsTest` runs the iya-sts interop vectors in `library/src/test/resources/sig-interop-vectors` (data only; regenerate with sig-interop-vectors/generate.mjs) and fails when an allow-listed algorithm has no passing vector. Never read or copy iya-sts source (BUSL-1.1); the vectors and its SPEC.md are enough.
+The README's [Signature algorithms](README.md#signature-algorithms) section is the one list of what the library verifies (Security Event Tokens and the GNAP `id_token` assertion, through `Jws.verify` and `JwsAlgorithms`), with its runtime (the JDK, and Bouncy Castle's lightweight API `bcprov-jdk18on` with no provider registered). Change it with the code. `SignatureVectorsTest` holds it: it runs the iya-sts interop vectors in `library/src/test/resources/sig-interop-vectors` (data only; regenerate with sig-interop-vectors/generate.mjs) and fails when an algorithm in `JwsAlgorithms.ASYMMETRIC` has no passing vector. Never read or copy iya-sts source (BUSL-1.1); the vectors and its SPEC.md are enough.
 
 ## Errors
 
