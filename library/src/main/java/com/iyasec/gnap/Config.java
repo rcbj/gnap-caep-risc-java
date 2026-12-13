@@ -90,9 +90,12 @@ public final class Config {
         }
         if (doc.get("privateKey") == null) throw new GnapError("config", "privateKey is required");
         Path base = baseDir == null ? Path.of(".") : baseDir;
-        String privateKey = keyValue(String.valueOf(doc.get("privateKey")), base, "the private key");
+        String privateKey = doc.get("privateKey") instanceof Map<?, ?> jwk
+            ? Json.dumps(jwk)
+            : keyValue(String.valueOf(doc.get("privateKey")), base, "the private key");
+        String keyAlg = doc.get("keyAlg") == null ? null : String.valueOf(doc.get("keyAlg")).trim();
         String certificate = doc.get("certificate") == null ? null : keyValue(String.valueOf(doc.get("certificate")), base, "the certificate");
-        Keys.ClientKey key = Keys.load(privateKey, certificate, proofRaw.isEmpty() ? null : proofRaw);
+        Keys.ClientKey key = Keys.load(privateKey, certificate, proofRaw.isEmpty() ? null : proofRaw, keyAlg == null || keyAlg.isEmpty() ? null : keyAlg);
         if ("mtls".equals(key.proof) && !grantEndpoint.startsWith("https:")) {
             throw new GnapError("config", "mutual TLS needs an https grant endpoint");
         }
@@ -239,7 +242,7 @@ public final class Config {
             if (found == null || found.isBlank()) throw new GnapError("config", value + " is not set");
             return found;
         }
-        if (value.contains("-----BEGIN")) return value;
+        if (value.contains("-----BEGIN") || value.startsWith("{")) return value;
         return readPath(value.startsWith("file:") ? value.substring(5) : value, base, what);
     }
 
