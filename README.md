@@ -170,6 +170,8 @@ The container entrypoint also refreshes the file from the provider at start (`co
 
 ## Signature algorithms
 
+### Verified
+
 `JwsAlgorithms` verifies every signature iya-sts can put on what this library receives: the Security Event Tokens of the Shared Signals stream (`SignalsReceiver`) and the `id_token` assertion in a GNAP subject. Both go through `Jws.verify` (`com.iyasec.gnap.ssf.Jws`), which accepts exactly the algorithms in `JwsAlgorithms.ASYMMETRIC`:
 
 | Algorithm | Kind | Verified on | Notes |
@@ -204,6 +206,27 @@ The container entrypoint also refreshes the file from the provider at start (`co
 - **Refused:** `none`, `HS256`/`HS384`/`HS512` and every other name not in the table, and a header with `crit`.
 - **Runtime:** RSA, ECDSA on the NIST curves and EdDSA (Ed25519 and Ed448) run on the JDK. `ES256K`, ML-DSA, SLH-DSA, the composites' ML-DSA half and the SHAKE256 pre-hash run on Bouncy Castle's lightweight API, `org.bouncycastle:bcprov-jdk18on` 1.87 (Bouncy Castle Licence, MIT-style), so no security provider is registered: the JDK no longer has secp256k1, has ML-DSA only from JDK 24 and without the context string the composites need, and has no SLH-DSA. The bytecode is Java 17, so the library runs on Java 17 or later; the test image is `maven:3.10.0-eclipse-temurin-27`.
 - **Interop:** `SignatureVectorsTest` runs every vector in `library/src/test/resources/sig-interop-vectors` (made by iya-sts's own signer) through `Jws.verify`: every valid one verifies, every invalid one is refused, and `everyListedAlgorithmHasAPassingVector` fails if an algorithm in `JwsAlgorithms.ASYMMETRIC` has no passing vector. iya-sts never signs a JWS with the name `Ed25519`, so that row is proved with a key pair the test makes.
+
+### Signed by the library
+
+The library signs with one key: the client instance key (`privateKey`, with `certificate` for `mtls`), loaded by `Keys.load`. The algorithm is not configured; it follows from the key (`Keys.publicJwk`), and the signature is made by `Keys.ClientKey.sign` on the JDK.
+
+| What is signed | Algorithms offered | Default | Key types / sizes | How it is chosen (config option) |
+|---|---|---|---|---|
+| GNAP request proof, `httpsig` (HTTP Message Signatures, RFC 9421; `HttpSig.sign`) | `ES256` (= RFC 9421 `ecdsa-p256-sha256`), `ES384` (`ecdsa-p384-sha384`), `ES512` (ECDSA P-521, SHA-512, `r \|\| s`; RFC 9421 registers no name for it), `RS256` (`rsa-v1_5-sha256`), `EdDSA` (`ed25519`) | `ES256` for the P-256 key the install script makes | EC P-256 / P-384 / P-521; RSA (any size: the library sets no minimum); Ed25519 | `keyProof` `httpsig` (the default when no `certificate` is given); the key decides the algorithm. No `alg` signature parameter is sent: the grant server reads the algorithm from the registered key. Label `sig1`; covered components `"@method" "@target-uri"`, then `"content-digest"` (RFC 9530, `sha-256`) when the request has a body, then `"authorization"` when the request carries a token; parameters `created`, `nonce` (16 random bytes), `keyid` (the key's RFC 7638 thumbprint) and `tag="gnap"` |
+| GNAP request proof, `jwsd` (detached JWS, RFC 9635 §7.3.3; `Jwsd.detached`) | `ES256`, `ES384`, `ES512`, `RS256`, `EdDSA` | as above | as above | `keyProof` `jwsd`. Header `typ` `gnap-binding-jwsd`, `alg`, `kid`, `htm`, `uri`, `created`, and `ath` (SHA-256 of the access token) when a token is sent; the payload is the base64url SHA-256 of the body, empty without one. Sent as `Detached-JWS` |
+| GNAP request proof, `mtls` (RFC 9635 §7.3.1) | the TLS client signature (JDK TLS stack, `Http`) with the same key | — | the key of `certificate`, which must be the public half of `privateKey` | `keyProof` `mtls` (the default when `certificate` is given). The library signs nothing itself; the TLS handshake does |
+| Self-signed certificate (`X509Gen.createSelfSigned`, a helper the tests and demo use) | `SHA256withECDSA` (ECDSA P-256, SHA-256) on a new P-256 key | the only one | EC P-256 | none; key usage `digitalSignature` only |
+| Embedded PEP's RFC 7523 assertion and DPoP proofs (only with a `pep` section) | signed by the optional `com.iyasec:iya-pep` package, not by this library: `ES256` for its P-256 key, `RS256` for an RSA key of 2048 bits or more | `ES256` | EC P-256; RSA ≥ 2048 | `pep.assertionKey`; it must not be the client instance key ([docs/remote-pep.md](docs/remote-pep.md)) |
+
+- `PS256`/`PS384`/`PS512` appear in `Keys.ClientKey.sign`, but `Keys.publicJwk` always names an RSA key `RS256`, so the library never signs with RSA-PSS. An Ed448 key, or an EC key on a curve other than P-256, P-384 and P-521, is not loaded.
+- The library signs no DPoP proof, no client assertion and no request object of its own: GNAP binds every request to the client instance key through the proof above.
+
+## Encryption algorithms
+
+This library performs no encryption or decryption. It sends and accepts no JWE, and it has no encryption key. TLS on the back channel is the JDK's (`javax.net.ssl`, `Http`); the library only supplies the trust anchors (`tlsCa`) and, under `mtls`, the client certificate.
+
+**Other cryptography:** RFC 7638 JWK thumbprints (SHA-256) as the key's `kid`; the `mtls` key's SHA-256 certificate thumbprint; the RFC 9635 §4.2.3 interaction finish hash (SHA-256 of the two nonces, `interact_ref` and the grant endpoint; `Hashes.interactionHash`), compared in constant time (`MessageDigest.isEqual`), with each used hash refused a second time; the client finish nonce (24 bytes) and the `httpsig` nonce (16 bytes) from `java.security.SecureRandom`; RFC 9530 `Content-Digest` `sha-256`; `jwsd`'s `ath` (SHA-256).
 
 ## Errors
 

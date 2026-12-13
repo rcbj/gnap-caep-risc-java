@@ -14,6 +14,8 @@ GnapClient.Finished done = gnap.finishRedirect(query, List.of(started.pending.id
 
 The README's [Signature algorithms](README.md#signature-algorithms) section is the one list of what the library verifies (Security Event Tokens and the GNAP `id_token` assertion, through `Jws.verify` and `JwsAlgorithms`), with its runtime (the JDK, and Bouncy Castle's lightweight API `bcprov-jdk18on` with no provider registered). Change it with the code. `SignatureVectorsTest` holds it: it runs the iya-sts interop vectors in `library/src/test/resources/sig-interop-vectors` (data only; regenerate with sig-interop-vectors/generate.mjs) and fails when an algorithm in `JwsAlgorithms.ASYMMETRIC` has no passing vector. Never read or copy iya-sts source (BUSL-1.1); the vectors and its SPEC.md are enough.
 
+The same section's `### Signed by the library` table lists what the library signs (the GNAP key proofs `httpsig`, `jwsd` and `mtls` with the client instance key, from `HttpSig`, `Jwsd`, `Keys.ClientKey.sign`; `X509Gen`), and the README's [Encryption algorithms](README.md#encryption-algorithms) section says the library encrypts and decrypts nothing and lists its other cryptography. Both are read from the code: change them when the signing or key-loading code changes.
+
 ## Errors
 
 `Caught.error` records a caught exception through `java.lang.System.Logger`, including the stack, and the method then throws the `GnapError` it already threw. The caught exception is the cause. `Caught.warn` is the same record when the method recovers and does not throw: a later signing key, a poll retry, a false verification, sign-out cleanup, or a handler that must still acknowledge the Security Event Token. A `catch (GnapError)` that only throws that error again is not logged a second time.
