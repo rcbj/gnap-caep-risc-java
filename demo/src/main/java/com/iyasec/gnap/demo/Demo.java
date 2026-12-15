@@ -58,12 +58,25 @@ import java.util.concurrent.Executors;
  */
 public final class Demo {
     private static final Path HERE = Path.of("demo");
+    /**
+     * The session cookie and the sign-in-in-flight cookie. Browsers do not separate
+     * cookies by port, so a generic name (gsid, sid, aset) is overwritten by another
+     * demo on the same host; these names are this repository's own.
+     */
+    static final String SESSION_COOKIE = "gnap_caep_risc_java_sid";
+    static final String PENDING_COOKIE = "gnap_caep_risc_java_pending";
     private static final byte[] SECRET = secret();
     private static volatile GnapClient gnap;
     private static volatile String gnapError;
     private static volatile SignalsReceiver receiver;
     /** The receiver's own client grant (RFC 9635 section 1.6.3), rotated in place. Guarded by RECEIVER_LOCK. */
     private static GnapClient.Grant receiverGrant;
+    /**
+     * Set when the transmitter answered 401 to receiverGrant's token (its grant was
+     * revoked or finalized): the next headers call requests a new client grant.
+     * Guarded by RECEIVER_LOCK.
+     */
+    private static boolean receiverGrantDropped;
     private static final Object CLIENT_LOCK = new Object();
     private static final Object RECEIVER_LOCK = new Object();
     /** Set by {@link #serve} from the public URL: the cookies carry Secure on https. */
@@ -71,7 +84,7 @@ public final class Demo {
     static final Map<String, Session> SESSIONS = new ConcurrentHashMap<>();
     /**
      * The one session each browser's sign-in flow placed, by flow id. A
-     * browser's sign-ins share a flow (the gpending cookie carries it from one
+     * browser's sign-ins share a flow (the pending cookie (PENDING_COOKIE) carries it from one
      * /login to the next), so when two of them finish at once only the first
      * places a session; the other's grant is revoked. An entry lives exactly as
      * long as its session.
@@ -616,7 +629,7 @@ public final class Demo {
             GnapClient client = client(config, port, publicUrl, given);
             // This browser's sign-in flow: kept from an earlier /login of the
             // same browser that has not finished, else new.
-            Map<String, Object> earlier = Json.map(unseal(cookie(exchange, "gpending")));
+            Map<String, Object> earlier = Json.map(unseal(cookie(exchange, PENDING_COOKIE)));
             String flow = earlier != null && earlier.get("flow") instanceof String text && !text.isBlank() ? text : Json.b64url(random(18));
             GnapClient.GrantResult started = client.requestGrant();
             if (started.grant != null) {
@@ -627,7 +640,7 @@ public final class Demo {
             if (earlier != null && earlier.get("ids") instanceof List<?> list) for (Object item : list) ids.add(String.valueOf(item));
             ids.add(started.pending.id);
             while (ids.size() > 5) ids.remove(0);
-            String cookie = "gpending=" + seal(Json.obj("flow", flow, "ids", ids)) + "; Path=/; Max-Age=600; HttpOnly; SameSite=Lax" + secure();
+            String cookie = PENDING_COOKIE + "=" + seal(Json.obj("flow", flow, "ids", ids)) + "; Path=/; Max-Age=600; HttpOnly; SameSite=Lax" + secure();
             exchange.getResponseHeaders().add("Location", started.redirectUrl);
             exchange.getResponseHeaders().add("Cache-Control", "no-store");
             write(exchange, 302, new byte[0], "text/plain", cookie);
@@ -638,11 +651,11 @@ public final class Demo {
     }
 
     private static void callback(HttpExchange exchange, Path config, int port, String publicUrl, boolean given) throws Exception {
-        Map<String, Object> pending = Json.map(unseal(cookie(exchange, "gpending")));
+        Map<String, Object> pending = Json.map(unseal(cookie(exchange, PENDING_COOKIE)));
         List<String> ids = new ArrayList<>();
         if (pending != null && pending.get("ids") instanceof List<?> list) for (Object item : list) ids.add(String.valueOf(item));
         String flow = pending != null && pending.get("flow") instanceof String text && !text.isBlank() ? text : Json.b64url(random(18));
-        String clear = "gpending=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax" + secure();
+        String clear = PENDING_COOKIE + "=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax" + secure();
         try {
             Map<String, String> query = query(exchange.getRequestURI().getRawQuery());
             GnapClient client = client(config, port, publicUrl, given);
@@ -657,14 +670,14 @@ public final class Demo {
     }
 
     private static void logout(HttpExchange exchange) throws Exception {
-        Map<String, Object> opened = Json.map(unseal(cookie(exchange, "gsid")));
+        Map<String, Object> opened = Json.map(unseal(cookie(exchange, SESSION_COOKIE)));
         if (opened != null) {
             String id = String.valueOf(opened.get("id"));
             Session session = SESSIONS.get(id);
             if (session != null) endSession(id, session, true);
         }
         exchange.getResponseHeaders().add("Location", "/");
-        write(exchange, 303, new byte[0], "text/plain", "gsid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax" + secure());
+        write(exchange, 303, new byte[0], "text/plain", SESSION_COOKIE + "=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax" + secure());
     }
 
     private static void push(HttpExchange exchange, Path config, int port, String publicUrl, boolean given) throws Exception {
@@ -698,13 +711,13 @@ public final class Demo {
             return null;
         }
         SESSIONS.put(id, new Session(grant.subject, grant, flow));
-        Map<String, Object> opened = Json.map(unseal(cookie(exchange, "gsid")));
+        Map<String, Object> opened = Json.map(unseal(cookie(exchange, SESSION_COOKIE)));
         if (opened != null) {
             String prior = String.valueOf(opened.get("id"));
             Session replaced = SESSIONS.get(prior);
             if (replaced != null && !prior.equals(id)) endSession(prior, replaced, true);
         }
-        exchange.getResponseHeaders().add("Set-Cookie", "gsid=" + seal(Json.obj("id", id)) + "; Path=/; HttpOnly; SameSite=Lax" + secure());
+        exchange.getResponseHeaders().add("Set-Cookie", SESSION_COOKIE + "=" + seal(Json.obj("id", id)) + "; Path=/; HttpOnly; SameSite=Lax" + secure());
         write(exchange, 303, new byte[0], "text/plain", null);
         return id;
     }
@@ -883,6 +896,11 @@ public final class Demo {
                 }
             }, client.tls(),
                     request -> receiverHeaders(client, request), interval);
+            created.setOnUnauthorized(refusal -> {
+                if (dropReceiverGrant(refusal.authorization())) {
+                    System.out.println("ssf: the transmitter refused the receiver's grant (401); a new one is requested for the next poll");
+                }
+            });
             created.on("*", Demo::rememberEvent);
             created.setAddSubjects(client.config().addSubjects);
             created.usePep(client.pep());
@@ -905,6 +923,16 @@ public final class Demo {
     private static Map<String, String> receiverHeaders(GnapClient client, Map<String, Object> request) {
         GnapClient.Grant grant;
         synchronized (RECEIVER_LOCK) {
+            if (receiverGrant == null && receiverGrantDropped) {
+                try {
+                    receiverGrant = client.requestClientGrant(null);
+                    receiverGrantDropped = false;
+                } catch (Exception err) {
+                    // Refused again: this poll goes without, and the next tries again.
+                    Caught.warn(err);
+                    return Map.of();
+                }
+            }
             if (receiverGrant == null) return Map.of();
             try {
                 receiverGrant = client.ensureFresh(receiverGrant, null);
@@ -914,6 +942,22 @@ public final class Demo {
             grant = receiverGrant;
         }
         return client.authorizationHeaders(grant, String.valueOf(request.get("method")), String.valueOf(request.get("url")), request.get("body") instanceof String body ? body : null);
+    }
+
+    /**
+     * Drops the receiver's cached grant after the transmitter answered 401 to it, so
+     * the next headers call requests a new one. Only when the refused Authorization
+     * header still carries the cached grant's token: a 401 to a grant already replaced
+     * (a poll and an Add Subject racing) does not throw the new one away.
+     */
+    static boolean dropReceiverGrant(String authorization) {
+        synchronized (RECEIVER_LOCK) {
+            GnapClient.Grant held = receiverGrant;
+            if (held == null || authorization == null || !authorization.equals("GNAP " + held.accessToken)) return false;
+            receiverGrant = null;
+            receiverGrantDropped = true;
+            return true;
+        }
     }
 
     private static GnapClient client(Path config, int port, String publicUrl, boolean given) throws Exception {
@@ -970,6 +1014,7 @@ public final class Demo {
             current = receiver;
             receiver = null;
             receiverGrant = null;
+            receiverGrantDropped = false;
         }
         if (current != null) {
             try {
@@ -1035,7 +1080,7 @@ public final class Demo {
     }
 
     private static Session session(HttpExchange exchange) {
-        Map<String, Object> opened = Json.map(unseal(cookie(exchange, "gsid")));
+        Map<String, Object> opened = Json.map(unseal(cookie(exchange, SESSION_COOKIE)));
         if (opened == null) return null;
         return SESSIONS.get(String.valueOf(opened.get("id")));
     }

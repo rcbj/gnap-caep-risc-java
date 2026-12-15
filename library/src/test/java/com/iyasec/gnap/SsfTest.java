@@ -43,6 +43,8 @@ class SsfTest {
     static final List<Map<String, Object>> streams = new ArrayList<>();
     static int created;
     static String authorization = "";
+    /** An Authorization value the transmitter now answers 401 to: a revoked grant. */
+    static volatile String refused = "";
     static final List<Map<String, Object>> signed = new ArrayList<>();
     static boolean subjectEndpoints;
     static int subjectStatus = 204;
@@ -71,7 +73,9 @@ class SsfTest {
             String path = exchange.getRequestURI().getPath();
             authorization = exchange.getRequestHeaders().getFirst("Authorization");
             if (authorization == null) authorization = "";
-            if (!"GNAP app-token".equals(authorization) && !"/.well-known/ssf-configuration".equals(path) && !path.startsWith("/jwks")) {
+            boolean accepted = ("GNAP app-token".equals(authorization) || "GNAP app-token-2".equals(authorization))
+                    && !authorization.equals(refused);
+            if (!accepted && !"/.well-known/ssf-configuration".equals(path) && !path.startsWith("/jwks")) {
                 send(exchange, 401, Json.dumps(Map.of("error", "invalid_token")));
                 return;
             }
@@ -241,6 +245,69 @@ class SsfTest {
         assertEquals("invalid_key", Json.map(errs.get(bad)).get("err"));
         receiver.verify("abc");
         receiver.stop();
+    }
+
+    @Test
+    void aRefusedGrantIsReportedAndTheNextPollUsesANewOne() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<String> grant = new java.util.concurrent.atomic.AtomicReference<>("GNAP app-token");
+        java.util.concurrent.atomic.AtomicInteger requested = new java.util.concurrent.atomic.AtomicInteger();
+        List<SignalsReceiver.Unauthorized> told = new ArrayList<>();
+        SignalsReceiver receiver = new SignalsReceiver(base, (ids, event) -> { }, null, request -> {
+            String held = grant.get();
+            if (held == null) {
+                // The application's cached grant was dropped: it requests a new one.
+                requested.incrementAndGet();
+                grant.compareAndSet(null, "GNAP app-token-2");
+                held = grant.get();
+            }
+            return Map.of("authorization", held);
+        }, 60_000L);
+        receiver.setOnUnauthorized(refusal -> {
+            told.add(refusal);
+            grant.compareAndSet(refusal.authorization(), null);
+        });
+        List<Map<String, Object>> savedStreams = new ArrayList<>(streams);
+        int savedCreated = created;
+        try {
+            receiver.start();
+            receiver.pollOnce();
+            refused = "GNAP app-token";
+            GnapError err = assertThrows(GnapError.class, receiver::pollOnce);
+            assertTrue(err.getMessage().contains("401"));
+            assertEquals(1, told.size());
+            assertEquals(401, told.get(0).status());
+            assertEquals("POST", told.get(0).method());
+            assertTrue(told.get(0).url().contains("/ssf/poll/"));
+            assertEquals("GNAP app-token", told.get(0).authorization());
+            assertEquals(0, requested.get());
+            assertFalse(receiver.pollOnce());
+            assertEquals(1, requested.get());
+            assertEquals("GNAP app-token-2", authorization);
+            assertEquals(1, told.size());
+        } finally {
+            refused = "";
+            receiver.stop();
+            restoreTransmitter(savedStreams, savedCreated);
+        }
+    }
+
+    @Test
+    void aThrowingUnauthorizedCallbackDoesNotHideThePollFailure() throws Exception {
+        SignalsReceiver receiver = new SignalsReceiver(base, (ids, event) -> { }, null,
+                request -> Map.of("authorization", "GNAP app-token"), 60_000L);
+        receiver.setOnUnauthorized(refusal -> { throw new IllegalStateException("callback failed"); });
+        List<Map<String, Object>> savedStreams = new ArrayList<>(streams);
+        int savedCreated = created;
+        try {
+            receiver.start();
+            refused = "GNAP app-token";
+            GnapError err = assertThrows(GnapError.class, receiver::pollOnce);
+            assertTrue(err.getMessage().contains("401"));
+        } finally {
+            refused = "";
+            receiver.stop();
+            restoreTransmitter(savedStreams, savedCreated);
+        }
     }
 
     @Test

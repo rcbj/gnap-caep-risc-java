@@ -16,6 +16,8 @@ COPY scripts scripts
 COPY demo/gnap.json demo/gnap.json
 # com.iyasec:iya-pep 0.1.0 comes from Maven Central, by version, like every
 # other dependency.
+# The install script's own tests (stdlib only, a stubbed HTTP layer).
+RUN python3 -m unittest discover -s scripts -p 'test_*.py'
 RUN mvn -B test
 
 FROM maven:3.10.0-eclipse-temurin-27 AS build
