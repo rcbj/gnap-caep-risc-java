@@ -62,6 +62,9 @@ public final class SignalsReceiver {
     private final Set<String> added = new LinkedHashSet<>();
     private volatile boolean addSubjects = true;
     private volatile Consumer<String> onError;
+    private volatile Consumer<Unauthorized> onUnauthorized;
+    /** Set when a poll's 401 was reported, so the loop polls again at the normal interval. */
+    private volatile boolean unauthorizedReported;
     private volatile Pep pep;
     /** Requested or Excluded, kept across a Down report so a later good poll restores it. */
     private EventStream pepStreamState;
@@ -110,6 +113,23 @@ public final class SignalsReceiver {
 
     /** A refusal or failure line. Without one, the line is printed. */
     public void setOnError(Consumer<String> onError) { this.onError = onError; }
+
+    /**
+     * A 401 from the transmitter, as reported to {@link #setOnUnauthorized}: the
+     * request's method and URL, and the {@code Authorization} header the headers
+     * function supplied for it ({@code null} when there was none), so the
+     * application can tell which credential was refused.
+     */
+    public record Unauthorized(int status, String method, String url, String authorization) {}
+
+    /**
+     * Called when the transmitter answers 401 to any of this receiver's calls,
+     * typically because the access token the headers function supplies was revoked
+     * or its grant finalized. The application drops the credential it cached so the
+     * headers function obtains a new one; the next poll, at the normal interval
+     * rather than the failure back-off, uses it. Exceptions it throws are logged.
+     */
+    public void setOnUnauthorized(Consumer<Unauthorized> onUnauthorized) { this.onUnauthorized = onUnauthorized; }
 
     /**
      * The embedded PEP whose policy events ride this stream. Call before
@@ -289,8 +309,11 @@ public final class SignalsReceiver {
             if (pollOnce()) delay = 0;
         } catch (Exception err) {
             Caught.warn(err);
-            delay = Math.min(pollIntervalMs * 4, 60_000);
+            // A 401 the application was told about: its new credential is tried at
+            // the normal interval, not after the failure back-off.
+            delay = unauthorizedReported ? pollIntervalMs : Math.min(pollIntervalMs * 4, 60_000);
         }
+        unauthorizedReported = false;
         if (!running) return;
         synchronized (pepGate) {
             if (!running) return;
@@ -316,6 +339,7 @@ public final class SignalsReceiver {
         if (!sentAck.isEmpty()) body.put("ack", sentAck);
         if (!sentErrs.isEmpty()) body.put("setErrs", sentErrs);
         Reply reply = call("POST", url, body);
+        if (reply.status == 401 && onUnauthorized != null) unauthorizedReported = true;
         if (reply.status != 200) {
             ack.addAll(0, sentAck);
             errs.putAll(sentErrs);
@@ -494,6 +518,18 @@ public final class SignalsReceiver {
         extra.putIfAbsent("accept", "application/json");
         if (text != null) extra.putIfAbsent("content-type", "application/json");
         Http.Answer answer = Http.send(url, method, extra, text, tls, "ssf");
+        Consumer<Unauthorized> told = onUnauthorized;
+        if (answer.status == 401 && told != null) {
+            String authorization = null;
+            for (Map.Entry<String, String> header : extra.entrySet()) {
+                if ("authorization".equalsIgnoreCase(header.getKey())) authorization = header.getValue();
+            }
+            try {
+                told.accept(new Unauthorized(answer.status, method, url, authorization));
+            } catch (Exception err) {
+                Caught.warn(err);
+            }
+        }
         Object parsed = null;
         if (answer.body != null && !answer.body.isEmpty()) {
             try { parsed = Json.parse(answer.body); } catch (Exception err) {
