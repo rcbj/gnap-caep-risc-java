@@ -470,6 +470,97 @@ def _errors(body):
     return [str(item) for item in raw]
 
 
+TRANSACTION_HEADER = "Iya-Transaction-ID"
+
+
+def transaction_required_help(method, path):
+    return (f"{method} /admin-api{path} was refused with transaction_required: this iya-sts enforces "
+            "transaction identifiers (transactions.enforce on, the product-mode default) and would not "
+            "issue one to this script's client-credentials token. Run an iya-sts that includes "
+            "rcbj/iya-sts#2761, or set the realm's transactions.enforce to warn "
+            "(POST /admin-api/config/set {\"key\":\"transactions.enforce\",\"value\":\"warn\"}), "
+            "then run this script again.")
+
+
+def marked_operations(index_body):
+    """(method, path) -> operationId for each operation the management API index marks.
+
+    A row's ``transaction`` is null, or names the identifier type it needs; only ``api``
+    identifiers can be created by a program, so only those are kept.
+    """
+    marked = {}
+    for row in (index_body or {}).get("operations") or []:
+        if not isinstance(row, dict):
+            continue
+        need = row.get("transaction")
+        if not isinstance(need, dict) or need.get("type") != "api":
+            continue
+        method, path, operation = row.get("method"), row.get("path"), row.get("operationId")
+        if isinstance(method, str) and isinstance(path, str) and isinstance(operation, str):
+            marked[(method.upper(), path)] = operation
+    return marked
+
+
+def admin_api(base, bearer_for, call=None):
+    """The script's /admin-api caller: ``api(path, body=None, method="POST", security=False)``.
+
+    In product mode iya-sts refuses a call to a marked operation (roles/add-member,
+    users/set-password, ...) without an Iya-Transaction-ID. The index (GET /admin-api) is
+    read once; before each marked call a fresh one-use identifier is created with the
+    same token that makes the call (a program's identifier is bound to that token), and
+    sent. When the index cannot be read or the create is refused (an older iya-sts answers
+    403 transaction_forbidden), the call goes without one: under warn or off it runs. The
+    identifier and its status handle are never printed.
+    """
+    call = call or (lambda *a, **k: _json(*a, **k))
+    index = {}
+
+    def headers_for(bearer):
+        return {"accept": "application/json", "authorization": f"Bearer {bearer}"}
+
+    def marked():
+        if "ops" not in index:
+            try:
+                answered = call(f"{base}/admin-api", "GET", headers_for(bearer_for(False)), None)
+                index["ops"] = marked_operations(answered["body"]) if answered["status"] == 200 else {}
+            except Exception:
+                # No index (an older iya-sts, or a refusal): calls go without an identifier.
+                index["ops"] = {}
+        return index["ops"]
+
+    def transaction_for(operation, bearer):
+        try:
+            made = call(f"{base}/admin-api/transactions", "POST",
+                        {**headers_for(bearer), "content-type": "application/json"},
+                        json.dumps({"operation": operation, "type": "api"}))
+        except Exception:
+            # 401/403 (transaction_forbidden on an iya-sts before #2761): go without.
+            return None
+        made_id = made["body"].get("transactionId")
+        if made["status"] in (200, 201) and isinstance(made_id, str) and made_id:
+            return made_id
+        return None
+
+    def api(path, body=None, method="POST", security=False):
+        bearer = bearer_for(security)
+        headers = headers_for(bearer)
+        operation = marked().get((method.upper(), "/admin-api" + path.split("?", 1)[0]))
+        if operation:
+            made_id = transaction_for(operation, bearer)
+            if made_id:
+                headers[TRANSACTION_HEADER] = made_id
+        payload = None
+        if body is not None:
+            headers["content-type"] = "application/json"
+            payload = json.dumps(body)
+        answered = call(f"{base}/admin-api{path}", method, headers, payload)
+        if answered["status"] == 400 and answered["body"].get("error") == "transaction_required":
+            raise RuntimeError(transaction_required_help(method, path.split("?", 1)[0]))
+        return answered
+
+    return api
+
+
 def mint_admin_token(base, secret, scope="admin:read admin:write"):
     form = f"grant_type=client_credentials&scope={quote(scope)}&resource={quote(base + '/admin-api', safe='')}"
     basic = base64.b64encode(f"sts-api-client:{secret}".encode()).decode()
@@ -783,18 +874,14 @@ def main(argv=None):
     token = mint_admin_token(base, secret)
     security_token = []
 
-    def api(path, body=None, method="POST", security=False):
-        bearer = token
-        if security:
-            if not security_token:
-                security_token.append(mint_admin_token(base, secret, "admin:read admin:security"))
-            bearer = security_token[0]
-        headers = {"accept": "application/json", "authorization": f"Bearer {bearer}"}
-        payload = None
-        if body is not None:
-            headers["content-type"] = "application/json"
-            payload = json.dumps(body)
-        return _json(f"{base}/admin-api{path}", method, headers, payload)
+    def bearer_for(security):
+        if not security:
+            return token
+        if not security_token:
+            security_token.append(mint_admin_token(base, secret, "admin:read admin:security"))
+        return security_token[0]
+
+    api = admin_api(base, bearer_for)
 
     plan = plan_for(files, base, args["test_user"], key_json)
     create = next(call for call in plan if call["when"] == "create")

@@ -162,7 +162,7 @@ class ConcurrencyDemoTest {
     }
 
     /**
-     * A brand-new browser (no gsid) starts two sign-ins, one after the other,
+     * A brand-new browser (no session cookie) starts two sign-ins, one after the other,
      * and both finish at the same moment. The browser keeps ONE session; the
      * other is never placed and its grant is revoked, so nothing is orphaned:
      * no session nobody holds, no subject tracked for it, no grant left live.
@@ -219,7 +219,7 @@ class ConcurrencyDemoTest {
     }
 
     private static boolean setsSession(HttpResponse<String> response) {
-        for (String set : response.headers().allValues("Set-Cookie")) if (set.startsWith("gsid=") && !set.startsWith("gsid=;")) return true;
+        for (String set : response.headers().allValues("Set-Cookie")) if (set.startsWith(Demo.SESSION_COOKIE + "=") && !set.startsWith(Demo.SESSION_COOKIE + "=;")) return true;
         return false;
     }
 
@@ -277,7 +277,7 @@ class ConcurrencyDemoTest {
     /**
      * One person's browser: its own cookie jar, no redirects followed. The JDK's
      * CookieManager drops a cookie whose Path is not a prefix of the request
-     * path (gpending is set on /login for /callback), so the jar is kept here.
+     * path (the pending cookie is set on /login for /callback), so the jar is kept here.
      */
     static final class Browser {
         private final HttpClient http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();

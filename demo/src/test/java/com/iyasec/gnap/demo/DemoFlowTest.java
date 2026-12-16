@@ -234,7 +234,7 @@ class DemoFlowTest {
             assertEquals(302, back.status, back.body);
             Page callback = browser.fetch("GET", back.header("location"));
             assertEquals(303, callback.status, callback.body);
-            assertFalse(browser.cookie("gsid") == null, "the session cookie is set");
+            assertFalse(browser.cookie(Demo.SESSION_COOKIE) == null, "the session cookie is set");
             return browser;
         }
 
