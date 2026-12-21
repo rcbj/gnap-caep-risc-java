@@ -38,7 +38,7 @@
     <dependency>
       <groupId>com.nimbusds</groupId>
       <artifactId>nimbus-jose-jwt</artifactId>
-      <version>10.11</version>
+      <version>10.11.1</version>
     </dependency>
     <dependency>
       <!-- ML-DSA (with the context string composites need), SLH-DSA, secp256k1 and
@@ -82,7 +82,7 @@
       </plugin>
       <plugin>
         <artifactId>maven-surefire-plugin</artifactId>
-        <version>3.6.1</version>
+        <version>3.7.0</version>
       </plugin>
     </plugins>
   </build>
