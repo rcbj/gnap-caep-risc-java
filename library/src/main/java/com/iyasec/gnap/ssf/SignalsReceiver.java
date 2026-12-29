@@ -204,12 +204,31 @@ public final class SignalsReceiver {
         });
     }
 
+    /**
+     * Tracks a local session. A {@link GnapError} ("try again") means the
+     * index could not keep it: end the application's session (or refuse the
+     * sign-in) rather than keep one no revocation can reach.
+     */
     public void track(SessionIndex.Tracked session) {
         SessionIndex.Tracked replaced;
         SessionIndex.Index index = this.index;
+        RuntimeException failed = null;
+        boolean replacedGone = false;
         synchronized (index) {
             replaced = index.get(session.localId);
-            index.add(session);
+            try {
+                index.add(session);
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+                failed = err;
+                // The add took the session it replaced with it.
+                replacedGone = replaced != null && index.get(session.localId) == null;
+            }
+        }
+        if (failed != null) {
+            // Outside the index lock: Remove Subject takes added, then index.
+            if (replacedGone) subjectGone(replaced);
+            throw failed;
         }
         if (replaced != null) subjectGone(replaced);
         subjectAdded(session);
