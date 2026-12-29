@@ -14,6 +14,8 @@ COPY demo/pom.xml demo/pom.xml
 COPY demo/src demo/src
 COPY scripts scripts
 COPY demo/gnap.json demo/gnap.json
+# AlgorithmTableTest checks the algorithm table against this page.
+COPY docs/algorithms.md docs/algorithms.md
 # com.iyasec:iya-pep 0.1.0 comes from Maven Central, by version, like every
 # other dependency.
 # The install script's own tests (stdlib only, a stubbed HTTP layer).

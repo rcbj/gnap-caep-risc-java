@@ -5,7 +5,7 @@
        The demo is the sibling module ../demo, which is never published. -->
   <groupId>com.iyasec</groupId>
   <artifactId>gnap-caep-risc</artifactId>
-  <version>0.1.1</version>
+  <version>0.2.0</version>
   <name>gnap-caep-risc</name>
   <description>Server-side GNAP client with a registered key, key-bound tokens, and a CAEP and RISC receiver</description>
   <url>https://github.com/rcbj/gnap-caep-risc-java</url>
@@ -36,14 +36,18 @@
   </properties>
   <dependencies>
     <dependency>
+      <!-- JWS: RS*, PS* and ES256/384/512 are signed and verified by Nimbus;
+           the post-quantum, composite, EdDSA and ES256K verifiers and signers
+           plug into it (com.iyasec.gnap.crypto.AlgorithmTable). Apache 2.0. -->
       <groupId>com.nimbusds</groupId>
       <artifactId>nimbus-jose-jwt</artifactId>
-      <version>10.11</version>
+      <version>10.11.1</version>
     </dependency>
     <dependency>
-      <!-- ML-DSA (with the context string composites need), SLH-DSA, secp256k1 and
-           SHAKE256 for JWS verification, through the lightweight API (no provider is
-           registered). Bouncy Castle Licence (MIT-style). -->
+      <!-- ML-DSA (with the context string composites need), SLH-DSA, secp256k1,
+           EdDSA and SHAKE256 for the JWS algorithms Nimbus does not cover
+           (com.iyasec.gnap.crypto.IyaJoseProvider), through the lightweight API
+           (no provider is registered). Bouncy Castle Licence (MIT-style). -->
       <groupId>org.bouncycastle</groupId>
       <artifactId>bcprov-jdk18on</artifactId>
       <version>1.87</version>
