@@ -98,6 +98,11 @@ public final class Jws {
 
     private static byte[] b64(String value, String what) {
         if (value == null || !value.matches("[A-Za-z0-9_-]*")) throw new GnapError("signature", "the JWS " + what + " is not base64url");
-        return Json.b64urlDecode(value);
+        try {
+            return Json.b64urlDecode(value);
+        } catch (IllegalArgumentException err) {
+            Caught.error(err);
+            throw new GnapError("signature", "the JWS " + what + " is not base64url", err);
+        }
     }
 }

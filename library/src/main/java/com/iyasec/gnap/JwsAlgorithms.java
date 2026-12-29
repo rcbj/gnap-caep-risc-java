@@ -14,7 +14,6 @@ import com.nimbusds.jose.util.Base64URL;
 import java.math.BigInteger;
 import java.security.PublicKey;
 import java.security.interfaces.RSAPublicKey;
-import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 
@@ -108,6 +107,7 @@ public final class JwsAlgorithms {
             switch (keyType(alg)) {
                 case "RSA": {
                     BigInteger n = new BigInteger(1, b64u(jwk.get("n")));
+                    b64u(jwk.get("e"));
                     if (n.bitLength() < MIN_RSA_BITS) {
                         Caught.warn(new IllegalArgumentException("the RSA key is " + n.bitLength() + " bits; at least " + MIN_RSA_BITS + " are required"));
                         return null;
@@ -165,11 +165,10 @@ public final class JwsAlgorithms {
         };
     }
 
+    // Strict base64url (Json.b64urlDecode): one encoding per octet string.
     private static byte[] b64u(Object value) {
-        if (!(value instanceof String text) || !text.matches("[A-Za-z0-9_-]*")) {
-            throw new IllegalArgumentException("a key member is not base64url");
-        }
-        return Base64.getUrlDecoder().decode(text);
+        if (!(value instanceof String text)) throw new IllegalArgumentException("a key member is not base64url");
+        return com.iyasec.gnap.Json.b64urlDecode(text);
     }
 
     private static String text(Object value) {
