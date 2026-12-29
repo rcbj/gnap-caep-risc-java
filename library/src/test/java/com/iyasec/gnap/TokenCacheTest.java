@@ -1,0 +1,578 @@
+// SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+// SPDX-License-Identifier: MIT
+
+package com.iyasec.gnap;
+
+import com.iyasec.gnap.ssf.Events;
+import com.iyasec.gnap.ssf.SessionIndex;
+import com.iyasec.gnap.ssf.SessionStore;
+import com.iyasec.gnap.ssf.SignalsReceiver;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * The token cache (docs/token-cache.md): envelopes, slots, key providers,
+ * lifetimes in the configuration, the sealed grants in progress, single-flight
+ * rotation, redaction, and revocation through a shared session store.
+ */
+class TokenCacheTest {
+    static ConcurrencyStub stub;
+    static ExecutorService pool;
+
+    @BeforeAll
+    static void up() throws Exception {
+        stub = new ConcurrencyStub();
+        pool = Executors.newCachedThreadPool();
+    }
+
+    @AfterAll
+    static void down() {
+        if (pool != null) pool.shutdownNow();
+        if (stub != null) stub.close();
+    }
+
+    /**
+     * A receiver polls once as it starts, so a SET another test left queued
+     * (unacknowledged when its receiver stopped) would reach this one.
+     */
+    @BeforeEach
+    void emptyTheQueue() {
+        synchronized (stub.queue) {
+            stub.queue.clear();
+        }
+    }
+
+    /** Drops every SET another test left queued, so a poll delivers only this test's. */
+    private static void queueOnly(String jti, String type, Map<String, Object> subId) throws Exception {
+        synchronized (stub.queue) {
+            stub.queue.clear();
+        }
+        stub.queueEvent(jti, type, subId);
+    }
+
+    private static byte[] key(int fill) {
+        byte[] out = new byte[32];
+        Arrays.fill(out, (byte) fill);
+        return out;
+    }
+
+    @Test
+    void anEnvelopeOpensOnlyInItsOwnSlotUnderItsOwnKey() {
+        CacheKeyProvider keys = CacheKeyProvider.random();
+        byte[] plain = "{\"secret\":\"continuation-token-1\"}".getBytes(StandardCharsets.UTF_8);
+        String first = CacheSeal.seal(keys, "ns", "slot-a", plain);
+        String second = CacheSeal.seal(keys, "ns", "slot-a", plain);
+        assertNotEquals(first, second, "a fresh nonce per write");
+        assertFalse(first.contains("continuation-token-1"));
+        Map<String, Object> envelope = Json.map(Json.parse(first));
+        assertEquals(Set.of("v", "kid", "nonce", "ct"), envelope.keySet());
+        assertEquals(12, Json.b64urlDecode((String) envelope.get("nonce")).length);
+        assertArrayEquals(plain, CacheSeal.open(keys, "ns", "slot-a", first));
+        assertNull(CacheSeal.open(keys, "ns", "slot-b", first), "another slot");
+        assertNull(CacheSeal.open(keys, "other", "slot-a", first), "another namespace");
+        assertNull(CacheSeal.open(CacheKeyProvider.random(), "ns", "slot-a", first), "another key");
+        assertNull(CacheSeal.open(keys, "ns", "slot-a", "{\"secret\":\"legacy\"}"), "a plaintext entry");
+        String ct = (String) envelope.get("ct");
+        String flipped = first.replace(ct, (ct.charAt(0) == 'A' ? "B" : "A") + ct.substring(1));
+        assertNull(CacheSeal.open(keys, "ns", "slot-a", flipped), "a changed byte");
+        assertNull(CacheSeal.open(null, "ns", "slot-a", first), "no provider");
+    }
+
+    @Test
+    void slotsAreKeyedHashesThatSeparateNamespaces() {
+        CacheKeyProvider keys = CacheKeyProvider.random();
+        String a = CacheSeal.slot(keys, "gnap-pending", "id-1");
+        assertEquals(a, CacheSeal.slot(keys, "gnap-pending", "id-1"));
+        assertNotEquals(a, CacheSeal.slot(keys, "gnap-used", "id-1"));
+        assertNotEquals(a, CacheSeal.slot(CacheKeyProvider.random(), "gnap-pending", "id-1"));
+        assertFalse(a.contains("id-1"));
+        String plain = CacheSeal.slot(null, "gnap-pending", "id-1");
+        assertEquals(43, plain.length());
+        assertNotEquals(a, plain);
+    }
+
+    @Test
+    void aStaticProviderRotatesAndRefusesBadKeys() {
+        CacheKeyProvider before = CacheKeyProvider.of(Map.of("k1", key(1)), "k1", key(9));
+        CacheKeyProvider after = CacheKeyProvider.of(Map.of("k1", key(1), "k2", key(2)), "k2", key(9));
+        String slot = CacheSeal.slot(before, "ns", "id");
+        assertEquals(slot, CacheSeal.slot(after, "ns", "id"), "the index key did not change");
+        String old = CacheSeal.seal(before, "ns", slot, new byte[] {1, 2, 3});
+        assertArrayEquals(new byte[] {1, 2, 3}, CacheSeal.open(after, "ns", slot, old));
+        assertTrue(CacheSeal.seal(after, "ns", slot, new byte[] {4}).contains("\"kid\":\"k2\""));
+        assertThrows(GnapError.class, () -> CacheKeyProvider.of(Map.of("k1", new byte[31]), "k1", key(9)));
+        assertThrows(GnapError.class, () -> CacheKeyProvider.of(Map.of("k1", key(1)), "k3", key(9)));
+        assertThrows(GnapError.class, () -> CacheKeyProvider.of(Map.of("k1", key(1)), "k1", new byte[16]));
+        assertFalse(after.toString().contains("[1, 1"));
+        assertTrue(after.current().toString().contains("<redacted>"));
+    }
+
+    @Test
+    void theTokenCacheLifetimesAreConfigured() {
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put("grantEndpoint", stub.base + "/gnap");
+        raw.put("application", "concurrency-demo");
+        raw.put("finishUri", "http://127.0.0.1:9/callback");
+        raw.put("allowInsecure", true);
+        raw.put("access", List.of("orders.read"));
+        raw.put("keyProof", "httpsig");
+        raw.put("privateKey", stub.clientPem.privateKeyPem);
+        raw.put("certificate", stub.clientPem.certificatePem);
+        raw.put("signals", false);
+        Config.Resolved defaults = Config.resolve(raw, Path.of("."));
+        assertEquals(86_400, defaults.tokenCache.idleSec);
+        assertEquals(2_592_000, defaults.tokenCache.absoluteSec);
+        raw.put("tokenCache", Map.of("idleTimeoutSec", 0, "absoluteLifetimeSec", 3600));
+        Config.Resolved set = Config.resolve(raw, Path.of("."));
+        assertEquals(0, set.tokenCache.idleSec);
+        assertEquals(3600, set.tokenCache.absoluteSec);
+        raw.put("tokenCache", Map.of("idleTimeoutSec", -1));
+        assertThrows(GnapError.class, () -> Config.resolve(raw, Path.of(".")));
+        raw.put("tokenCache", Map.of("idle", 5));
+        assertThrows(GnapError.class, () -> Config.resolve(raw, Path.of(".")));
+        raw.put("tokenCache", "1d");
+        assertThrows(GnapError.class, () -> Config.resolve(raw, Path.of(".")));
+    }
+
+    @Test
+    void lifetimesAreCheckedAtTheirBounds() {
+        CacheLifetimes both = new CacheLifetimes(60, 3600);
+        assertFalse(both.expired(0, 0, 59_999));
+        assertTrue(both.expired(0, 0, 60_000));
+        assertFalse(both.expired(0, 3_000_000, 3_000_001));
+        assertTrue(both.expired(0, 3_599_000, 3_600_000));
+        CacheLifetimes off = new CacheLifetimes(0, 0);
+        assertFalse(off.expired(0, 0, Long.MAX_VALUE / 2));
+        assertFalse(both.due(0, 59_999));
+        assertTrue(both.due(0, 60_000));
+        assertFalse(off.due(0, 120_000), "no write-back without an idle timeout");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> pendingOf(GnapClient gnap) throws Exception {
+        Field field = GnapClient.class.getDeclaredField("pending");
+        field.setAccessible(true);
+        return (Map<String, Object>) field.get(gnap);
+    }
+
+    private static String envelopeOf(Object held) throws Exception {
+        var accessor = held.getClass().getRecordComponents()[0].getAccessor();
+        accessor.setAccessible(true);
+        return (String) accessor.invoke(held);
+    }
+
+    @Test
+    void aGrantInProgressIsSealedAndKeyedByAHash() throws Exception {
+        GnapClient gnap = stub.client(null);
+        GnapClient.GrantResult started = gnap.requestGrant();
+        Map<String, Object> pending = pendingOf(gnap);
+        synchronized (pending) {
+            assertFalse(pending.containsKey(started.pending.id));
+            for (Map.Entry<String, Object> entry : pending.entrySet()) {
+                String envelope = envelopeOf(entry.getValue());
+                assertFalse(envelope.contains(started.pending.continuation.accessToken));
+                int g = ConcurrencyStub.grantOf(started.redirectUrl);
+                assertFalse(envelope.contains(stub.clientNonce(g)));
+                assertFalse(envelope.contains("server-nonce-" + g));
+                assertTrue(envelope.startsWith("{\"v\":1,"));
+            }
+        }
+        started.pending.context = "the application's context";
+        int n = ConcurrencyStub.grantOf(started.redirectUrl);
+        String ref = "ref-ada-" + n;
+        GnapClient.Finished done = gnap.finishRedirect(Map.of("hash", stub.finishHash(n, ref), "interact_ref", ref), List.of(started.pending.id));
+        assertEquals("ada", done.grant.subject.sub);
+        GnapError again = assertThrows(GnapError.class,
+                () -> gnap.finishRedirect(Map.of("hash", stub.finishHash(n, ref), "interact_ref", ref), List.of(started.pending.id)));
+        assertTrue(again.getMessage().contains("already used"), again.getMessage());
+    }
+
+    @Test
+    void aSharedSignalsEventForgetsTheGrantsInProgressOfItsSubjectOnly() throws Exception {
+        GnapClient gnap = stub.client(null);
+        GnapClient.GrantResult ada = gnap.requestGrant(null, null, "ada", true);
+        GnapClient.GrantResult bob = gnap.requestGrant(null, null, "bob", true);
+        Set<String> ended = ConcurrentHashMap.newKeySet();
+        SignalsReceiver receiver = new SignalsReceiver(stub.base, (ids, event) -> ended.addAll(ids), Map.of(), null, 60_000L);
+        receiver.setOnError(line -> { });
+        gnap.attach(receiver);
+        try {
+            receiver.start();
+            queueOnly("jti-forget", Events.ACCOUNT_DISABLED, Map.of("format", "iss_sub", "iss", stub.base, "sub", "ada"));
+            receiver.pollOnce();
+        } finally {
+            receiver.stop();
+        }
+        int adaN = ConcurrencyStub.grantOf(ada.redirectUrl);
+        String adaRef = "ref-ada-" + adaN;
+        assertThrows(GnapError.class,
+                () -> gnap.finishRedirect(Map.of("hash", stub.finishHash(adaN, adaRef), "interact_ref", adaRef), List.of(ada.pending.id)));
+        int bobN = ConcurrencyStub.grantOf(bob.redirectUrl);
+        String bobRef = "ref-bob-" + bobN;
+        assertEquals("bob", gnap.finishRedirect(Map.of("hash", stub.finishHash(bobN, bobRef), "interact_ref", bobRef), List.of(bob.pending.id)).grant.subject.sub);
+        assertEquals(0, gnap.forgetPendingOf("nobody"));
+    }
+
+    @Test
+    void concurrentRotationsOfOneGrantAreOneRequest() throws Exception {
+        stub.manageTokens = true;
+        stub.rotateDelayMs = 150;
+        try {
+            GnapClient gnap = stub.client(null);
+            for (int round = 0; round < 5; round++) {
+                GnapClient.GrantResult started = gnap.requestGrant();
+                int n = ConcurrencyStub.grantOf(started.redirectUrl);
+                String ref = "ref-rot-" + n;
+                GnapClient.Grant grant = gnap.finishRedirect(Map.of("hash", stub.finishHash(n, ref), "interact_ref", ref), List.of(started.pending.id)).grant;
+                assertNotNull(grant.manage);
+                CyclicBarrier barrier = new CyclicBarrier(8);
+                List<Future<GnapClient.Grant>> futures = new ArrayList<>();
+                for (int t = 0; t < 8; t++) {
+                    futures.add(pool.submit(() -> {
+                        barrier.await(10, TimeUnit.SECONDS);
+                        return gnap.ensureFresh(grant, grant.expiresAt);
+                    }));
+                }
+                Set<String> tokens = ConcurrentHashMap.newKeySet();
+                for (Future<GnapClient.Grant> future : futures) tokens.add(future.get(30, TimeUnit.SECONDS).accessToken);
+                assertEquals(1, stub.rotations.get(n).get(), "round " + round + ": one rotation request");
+                assertEquals(Set.of("rotated-" + n + "-1"), tokens);
+            }
+        } finally {
+            stub.manageTokens = false;
+            stub.rotateDelayMs = 0;
+        }
+    }
+
+    @Test
+    void nothingPrintsATokenANonceOrAKey() throws Exception {
+        GnapClient gnap = stub.client(null);
+        GnapClient.GrantResult started = gnap.requestGrant();
+        String printed = started.toString() + started.pending + started.pending.continuation;
+        assertFalse(printed.contains(started.pending.continuation.accessToken), printed);
+        int sent = ConcurrencyStub.grantOf(started.redirectUrl);
+        String nonce = stub.clientNonce(sent);
+        assertNotNull(nonce);
+        assertNotEquals(nonce, started.pending.id, "the pending id is an independent random value");
+        assertEquals(32, Json.b64urlDecode(started.pending.id).length);
+        assertNull(started.pending.clientNonce, "no nonce on the Pending handed out");
+        assertNull(started.pending.serverNonce);
+        assertFalse(printed.contains(nonce), printed);
+        assertFalse(printed.contains("server-nonce-" + sent), printed);
+        for (java.lang.reflect.Field field : GnapClient.Pending.class.getFields()) {
+            assertFalse(String.valueOf(field.get(started.pending)).contains(nonce), field.getName());
+        }
+        for (java.lang.reflect.Field field : GnapClient.GrantResult.class.getFields()) {
+            assertFalse(String.valueOf(field.get(started)).contains(nonce), field.getName());
+        }
+        int n = ConcurrencyStub.grantOf(started.redirectUrl);
+        String ref = "ref-eve-" + n;
+        GnapClient.Finished done = gnap.finishRedirect(Map.of("hash", stub.finishHash(n, ref), "interact_ref", ref), List.of(started.pending.id));
+        String grant = done.toString() + done.grant;
+        assertFalse(grant.contains(done.grant.accessToken), grant);
+        assertFalse(grant.contains(done.grant.continuation.accessToken), grant);
+        assertTrue(grant.contains("<redacted>"));
+        GnapError.Continuation carried = new GnapError.Continuation("https://as.example/c", "carried-token", 1.0);
+        assertFalse(carried.toString().contains("carried-token"));
+        String clientKey = gnap.key().toString();
+        assertFalse(clientKey.contains("PRIVATE"), clientKey);
+        assertFalse(clientKey.contains(gnap.key().privatePem().split("\n")[1]), clientKey);
+        SignalsReceiver.Unauthorized refused = new SignalsReceiver.Unauthorized(401, "POST", "https://t.example/poll", "GNAP the-token");
+        assertFalse(refused.toString().contains("the-token"), refused.toString());
+        SessionIndex.Tracked tracked = new SessionIndex.Tracked("cookie-value-1", "ada", "ada@example.com", "idp-sid-1", null);
+        assertFalse(tracked.toString().contains("cookie-value-1"));
+        assertFalse(tracked.toString().contains("idp-sid-1"));
+        assertFalse(CacheKeyProvider.random().toString().matches(".*[A-Za-z0-9_-]{43}.*"));
+    }
+
+    // --- Revocation through a shared store: two receivers, as two processes would be.
+
+    private static SignalsReceiver sharing(SessionStore store, CacheKeyProvider keys, Set<String> ended) {
+        SignalsReceiver created = new SignalsReceiver(stub.base, (ids, event) -> ended.addAll(ids), Map.of(), null, 60_000L);
+        created.setOnError(line -> { });
+        created.setAddSubjects(false);
+        created.useSessionIndex(new SessionIndex.Index(store, keys));
+        return created;
+    }
+
+    private static Map<String, Object> issSub(String sub) {
+        return Map.of("format", "iss_sub", "iss", stub.base, "sub", sub);
+    }
+
+    @Test
+    void eachEndingEventRemovesExactlyItsSessionsThroughTheSharedStore() throws Exception {
+        assertEquals(List.of(Events.SESSION_REVOKED, Events.ACCOUNT_DISABLED, Events.ACCOUNT_PURGED,
+                Events.CREDENTIAL_COMPROMISE, Events.SESSIONS_REVOKED), Events.DEFAULT_ENDING, "the default is unchanged");
+        assertFalse(Events.DEFAULT_EVENTS_REQUESTED.contains(Events.IDENTIFIER_CHANGED), "the requested events are unchanged");
+        SignalsReceiver plain = new SignalsReceiver(stub.base, (ids, event) -> { }, Map.of(), null, 60_000L);
+        assertFalse(plain.eventsRequested().contains(Events.IDENTIFIER_CHANGED));
+        plain.endOn(Events.CACHE_REVOKING);
+        assertTrue(plain.eventsRequested().contains(Events.IDENTIFIER_CHANGED), "endOn requests what it names");
+        for (String type : Events.DEFAULT_ENDING) endsThroughTheSharedStore(type, null, true);
+    }
+
+    private static final List<String> OPT_IN = List.of(Events.CREDENTIAL_CHANGE, Events.TOKEN_CLAIMS_CHANGE, Events.IDENTIFIER_CHANGED);
+
+    @Test
+    void credentialClaimsAndIdentifierChangesEndNoSessionByDefault() throws Exception {
+        for (String type : OPT_IN) endsThroughTheSharedStore(type, null, false);
+    }
+
+    @Test
+    void endOnOptsInToEndingSessionsOnTheOtherEvents() throws Exception {
+        for (String type : OPT_IN) endsThroughTheSharedStore(type, Events.CACHE_REVOKING, true);
+    }
+
+    private static int jti;
+
+    private static void endsThroughTheSharedStore(String type, List<String> endOn, boolean ends) throws Exception {
+        SessionStore.Memory store = new SessionStore.Memory();
+        CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key(3)), "k1", key(4));
+        Set<String> endedA = ConcurrentHashMap.newKeySet();
+        Set<String> endedB = ConcurrentHashMap.newKeySet();
+        SignalsReceiver a = sharing(store, keys, endedA);
+        SignalsReceiver b = sharing(store, keys, endedB);
+        if (endOn != null) b.endOn(endOn);
+        a.track(new SessionIndex.Tracked("A-ada-1", "ada", "ada@example.com", "sid-ada-1", null));
+        a.track(new SessionIndex.Tracked("A-ada-2", "ada", "ada@example.com", "sid-ada-2", null));
+        a.track(new SessionIndex.Tracked("A-bob-1", "bob", "bob@example.com", "sid-bob-1", null));
+        b.track(new SessionIndex.Tracked("B-ada-3", "ada", "ada@example.com", "sid-ada-3", null));
+        int before = store.size();
+        try {
+            synchronized (stub.queue) {
+                stub.queue.clear();
+            }
+            b.start();
+            queueOnly("jti-each-" + (jti++), type, issSub("ada"));
+            b.pollOnce();
+        } finally {
+            b.stop();
+        }
+        assertTrue(endedA.isEmpty(), type);
+        assertNotNull(a.sessionIndex().get("A-bob-1"), type + ": another person's session stays");
+        assertEquals(List.of("A-bob-1"), a.sessionIndex().byPerson("bob"), type);
+        if (ends) {
+            assertEquals(Set.of("A-ada-1", "A-ada-2", "B-ada-3"), endedB, type);
+            assertNull(a.sessionIndex().get("A-ada-1"), type + ": the other process no longer finds it");
+            assertNull(a.sessionIndex().get("B-ada-3"), type);
+            assertTrue(a.sessionIndex().byPerson("ada").isEmpty(), type);
+        } else {
+            assertTrue(endedB.isEmpty(), type + ": no session ends");
+            assertEquals(before, store.size(), type + ": the index is left alone");
+            assertEquals(List.of("A-ada-1", "A-ada-2", "B-ada-3"), a.sessionIndex().byPerson("ada"), type);
+        }
+    }
+
+    @Test
+    void anEmailEventForgetsTheGrantsInProgressWhoseUserNamedThatAddress() throws Exception {
+        GnapClient gnap = stub.client(null);
+        Map<String, Object> user = Map.of("sub_ids", List.of(Map.of("format", "email", "email", "Ada@Example.com")));
+        GnapClient.GrantResult ada = gnap.requestGrant(null, user, null, true);
+        GnapClient.GrantResult other = gnap.requestGrant(null, Map.of("sub_ids", List.of(Map.of("format", "email", "email", "bob@example.com"))), null, true);
+        SignalsReceiver receiver = new SignalsReceiver(stub.base, (ids, event) -> { }, Map.of(), null, 60_000L);
+        receiver.setOnError(line -> { });
+        receiver.setAddSubjects(false);
+        gnap.attach(receiver);
+        try {
+            receiver.start();
+            queueOnly("jti-email", Events.ACCOUNT_PURGED, Map.of("format", "email", "email", "ada@EXAMPLE.com"));
+            receiver.pollOnce();
+        } finally {
+            receiver.stop();
+        }
+        int n = ConcurrencyStub.grantOf(ada.redirectUrl);
+        String ref = "ref-ada-" + n;
+        assertThrows(GnapError.class,
+                () -> gnap.finishRedirect(Map.of("hash", stub.finishHash(n, ref), "interact_ref", ref), List.of(ada.pending.id)));
+        assertEquals(1, gnap.forgetPendingOfEmail("BOB@example.com"));
+        assertEquals(0, gnap.forgetPendingOfEmail("bob@example.com"));
+        assertNotNull(other.pending);
+    }
+
+    @Test
+    void theContextOfAGrantInProgressSurvivesACollection() throws Exception {
+        GnapClient gnap = stub.client(null);
+        GnapClient.GrantResult started = gnap.requestGrant(null, null, "carol", true);
+        started.pending.context = new StringBuilder("the application's context");
+        String id = started.pending.id;
+        int n = ConcurrencyStub.grantOf(started.redirectUrl);
+        started = null;
+        for (int i = 0; i < 3; i++) {
+            System.gc();
+            Thread.sleep(20);
+        }
+        String ref = "ref-dave-" + n;
+        GnapError err = assertThrows(GnapError.class,
+                () -> gnap.finishRedirect(Map.of("hash", stub.finishHash(n, ref), "interact_ref", ref), List.of(id)));
+        assertTrue(err.getMessage().contains("somebody other"), err.getMessage());
+        assertEquals("the application's context", String.valueOf(err.context));
+    }
+
+    @Test
+    void aPushFinishScansOutsideTheLockAndClaimsOnce() throws Exception {
+        GnapClient gnap = stub.client(null);
+        for (int round = 0; round < 10; round++) {
+            List<GnapClient.GrantResult> started = new ArrayList<>();
+            for (int i = 0; i < 20; i++) started.add(gnap.requestGrant());
+            GnapClient.GrantResult target = started.get(round % 20);
+            int n = ConcurrencyStub.grantOf(target.redirectUrl);
+            String ref = "ref-push-" + n;
+            Map<String, Object> body = Map.of("hash", stub.finishHash(n, ref), "interact_ref", ref);
+            CyclicBarrier barrier = new CyclicBarrier(8);
+            List<Future<Object>> futures = new ArrayList<>();
+            for (int t = 0; t < 8; t++) {
+                futures.add(pool.submit(() -> {
+                    barrier.await(10, TimeUnit.SECONDS);
+                    try {
+                        return gnap.finishPush(body);
+                    } catch (GnapError err) {
+                        return err.getMessage();
+                    }
+                }));
+            }
+            int finished = 0;
+            for (Future<Object> future : futures) {
+                Object result = future.get(30, TimeUnit.SECONDS);
+                if (result instanceof GnapClient.Finished) finished++;
+                else assertTrue(String.valueOf(result).contains("already used"), String.valueOf(result));
+            }
+            assertEquals(1, finished, "round " + round);
+            assertEquals(1, stub.continues.get(n).get(), "round " + round);
+        }
+    }
+
+    @Test
+    void aCredentialChangeForgetsGrantsInProgressWithoutEndingSessions() throws Exception {
+        GnapClient gnap = stub.client(null);
+        GnapClient.GrantResult ada = gnap.requestGrant(null, null, "ada", true);
+        Set<String> ended = ConcurrentHashMap.newKeySet();
+        SignalsReceiver receiver = new SignalsReceiver(stub.base, (ids, event) -> ended.addAll(ids), Map.of(), null, 60_000L);
+        receiver.setOnError(line -> { });
+        receiver.setAddSubjects(false);
+        gnap.attach(receiver);
+        receiver.track(new SessionIndex.Tracked("L-ada", "ada", null, null, null));
+        try {
+            receiver.start();
+            queueOnly("jti-cred", Events.CREDENTIAL_CHANGE, issSub("ada"));
+            receiver.pollOnce();
+        } finally {
+            receiver.stop();
+        }
+        assertTrue(ended.isEmpty());
+        assertNotNull(receiver.sessionIndex().get("L-ada"));
+        int n = ConcurrencyStub.grantOf(ada.redirectUrl);
+        String ref = "ref-ada-" + n;
+        assertThrows(GnapError.class,
+                () -> gnap.finishRedirect(Map.of("hash", stub.finishHash(n, ref), "interact_ref", ref), List.of(ada.pending.id)));
+    }
+
+    @Test
+    void aSessionRevokedNamingAProviderSessionEndsThatSessionOnly() throws Exception {
+        SessionStore.Memory store = new SessionStore.Memory();
+        CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key(5)), "k1", key(6));
+        Set<String> ended = ConcurrentHashMap.newKeySet();
+        SignalsReceiver a = sharing(store, keys, ConcurrentHashMap.newKeySet());
+        SignalsReceiver b = sharing(store, keys, ended);
+        a.track(new SessionIndex.Tracked("A-1", "ada", null, "sid-1", null));
+        a.track(new SessionIndex.Tracked("A-2", "ada", null, "sid-2", null));
+        try {
+            b.start();
+            Map<String, Object> complex = Map.of("format", "complex", "user", issSub("ada"), "session", Map.of("format", "opaque", "id", "sid-2"));
+            queueOnly("jti-sid", Events.SESSION_REVOKED, complex);
+            b.pollOnce();
+        } finally {
+            b.stop();
+        }
+        assertEquals(Set.of("A-2"), ended);
+        assertNotNull(a.sessionIndex().get("A-1"));
+        assertNull(a.sessionIndex().get("A-2"));
+    }
+
+    @Test
+    void anEventThatDoesNotEndASessionLeavesTheStoreAlone() throws Exception {
+        SessionStore.Memory store = new SessionStore.Memory();
+        CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key(7)), "k1", key(8));
+        Set<String> ended = ConcurrentHashMap.newKeySet();
+        SignalsReceiver b = sharing(store, keys, ended);
+        b.track(new SessionIndex.Tracked("B-1", "ada", null, null, null));
+        int before = store.size();
+        try {
+            b.start();
+            queueOnly("jti-enabled", Events.ACCOUNT_ENABLED, issSub("ada"));
+            b.pollOnce();
+        } finally {
+            b.stop();
+        }
+        assertTrue(ended.isEmpty());
+        assertEquals(before, store.size());
+        assertNotNull(b.sessionIndex().get("B-1"));
+    }
+
+    @Test
+    void revocationRacingTrackingAcrossTwoProcessesLosesNothing() throws Exception {
+        for (int round = 0; round < 5; round++) {
+            SessionStore.Memory store = new SessionStore.Memory();
+            CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key(11)), "k1", key(12));
+            Set<String> ended = ConcurrentHashMap.newKeySet();
+            SignalsReceiver a = sharing(store, keys, ConcurrentHashMap.newKeySet());
+            SignalsReceiver b = sharing(store, keys, ended);
+            for (int i = 0; i < 20; i++) a.track(new SessionIndex.Tracked("ada-" + i, "ada", null, null, null));
+            try {
+                emptyTheQueue();
+                b.start();
+                queueOnly("jti-race-" + round, Events.SESSIONS_REVOKED, issSub("ada"));
+                CyclicBarrier barrier = new CyclicBarrier(9);
+                List<Callable<Object>> tasks = new ArrayList<>();
+                for (int t = 0; t < 8; t++) {
+                    int me = t;
+                    tasks.add(() -> {
+                        barrier.await(10, TimeUnit.SECONDS);
+                        for (int i = 0; i < 10; i++) a.track(new SessionIndex.Tracked("bob-" + me + "-" + i, "bob", null, null, null));
+                        return null;
+                    });
+                }
+                tasks.add(() -> {
+                    barrier.await(10, TimeUnit.SECONDS);
+                    b.pollOnce();
+                    return null;
+                });
+                List<Future<Object>> futures = new ArrayList<>();
+                for (Callable<Object> task : tasks) futures.add(pool.submit(task));
+                for (Future<Object> future : futures) future.get(30, TimeUnit.SECONDS);
+            } finally {
+                b.stop();
+            }
+            assertEquals(20, ended.size(), "round " + round);
+            assertTrue(a.sessionIndex().byPerson("ada").isEmpty());
+            assertEquals(80, b.sessionIndex().byPerson("bob").size(), "round " + round);
+        }
+    }
+}

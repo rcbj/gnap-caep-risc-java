@@ -43,6 +43,8 @@ public final class Config {
         public long clockToleranceSec = 30;
         public long maxWaitSec = 30;
         public long transactionTtlSec = 600;
+        /** {@code tokenCache}: lifetimes of the state this client keeps (docs/token-cache.md). */
+        public CacheLifetimes tokenCache = CacheLifetimes.defaults();
         /** Present only when signals stay on and a transmitter was named. */
         public Map<String, Object> ssf;
         /** Add Subject for people signed in here. Default true; read only with a transmitter. */
@@ -200,10 +202,34 @@ public final class Config {
         if (doc.get("clockToleranceSec") instanceof Number number) out.clockToleranceSec = number.longValue();
         if (doc.get("maxWaitSec") instanceof Number number) out.maxWaitSec = number.longValue();
         if (doc.get("transactionTtlSec") instanceof Number number) out.transactionTtlSec = number.longValue();
+        out.tokenCache = tokenCache(doc.get("tokenCache"));
         out.ssf = ssf;
         out.addSubjects = addSubjects;
         out.pep = pep;
         return out;
+    }
+
+    /** {@code tokenCache}: {@code idleTimeoutSec} and {@code absoluteLifetimeSec}, seconds, 0 turning one off. */
+    private static CacheLifetimes tokenCache(Object raw) {
+        if (raw == null) return CacheLifetimes.defaults();
+        Map<String, Object> given = Json.map(raw);
+        if (given == null) throw new GnapError("config", "tokenCache must be an object");
+        for (String key : given.keySet()) {
+            if (!"idleTimeoutSec".equals(key) && !"absoluteLifetimeSec".equals(key)) {
+                throw new GnapError("config", "tokenCache has no setting " + key);
+            }
+        }
+        return new CacheLifetimes(
+                seconds(given.get("idleTimeoutSec"), "tokenCache.idleTimeoutSec", CacheLifetimes.DEFAULT_IDLE_SEC),
+                seconds(given.get("absoluteLifetimeSec"), "tokenCache.absoluteLifetimeSec", CacheLifetimes.DEFAULT_ABSOLUTE_SEC));
+    }
+
+    private static long seconds(Object raw, String name, long fallback) {
+        if (raw == null) return fallback;
+        if (!(raw instanceof Number number) || number.doubleValue() < 0 || number.doubleValue() != Math.rint(number.doubleValue())) {
+            throw new GnapError("config", name + " must be a whole number of seconds, 0 or more");
+        }
+        return number.longValue();
     }
 
     private static List<String> strings(Object value, List<String> fallback) {

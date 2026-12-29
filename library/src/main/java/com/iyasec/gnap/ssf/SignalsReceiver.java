@@ -52,12 +52,17 @@ public final class SignalsReceiver {
     private final Map<String, Object> tls;
     private final Function<Map<String, Object>, Map<String, String>> headers;
     private final List<String> eventsRequested;
-    private final List<String> endOn;
+    private volatile List<String> endOn;
     private final String description;
     private final long pollIntervalMs;
     private final int maxEvents;
     private final BiConsumer<List<String>, Event> onEnd;
-    private final SessionIndex.Memory index;
+    /**
+     * Where tracked sessions are kept. Replaced (never changed) by
+     * {@link #useSessionIndex} before {@link #start}; every compound step
+     * holds its monitor.
+     */
+    private volatile SessionIndex.Index index;
     /** Guarded by itself, held across each Add or Remove Subject call. */
     private final Set<String> added = new LinkedHashSet<>();
     private volatile boolean addSubjects = true;
@@ -98,7 +103,7 @@ public final class SignalsReceiver {
         this.tls = tls == null ? Map.of() : tls;
         this.headers = headers;
         this.eventsRequested = new ArrayList<>(Events.DEFAULT_EVENTS_REQUESTED);
-        this.endOn = new ArrayList<>(Events.DEFAULT_ENDING);
+        this.endOn = List.copyOf(Events.DEFAULT_ENDING);
         this.description = null;
         this.pollIntervalMs = pollIntervalMs == null ? 5000 : pollIntervalMs;
         this.maxEvents = 50;
@@ -107,6 +112,46 @@ public final class SignalsReceiver {
     }
 
     public Map<String, Object> stream() { return stream; }
+
+    /**
+     * The session index this receiver tracks sessions in. The default is
+     * {@link SessionIndex.Memory}: in this process, sealed under a random key.
+     * Receivers in several processes that are given indexes over one shared
+     * {@link SessionStore} (with one {@link com.iyasec.gnap.CacheKeyProvider})
+     * end a session wherever it was tracked. Call before {@link #track} and
+     * {@link #start}.
+     */
+    public void useSessionIndex(SessionIndex.Index index) {
+        if (index == null) throw new GnapError("config", "the session index is required");
+        this.index = index;
+    }
+
+    /**
+     * The event types that end the sessions they name ({@code onEndSessions}
+     * and removal from the index). The default is {@link Events#DEFAULT_ENDING};
+     * add {@link Events#CREDENTIAL_CHANGE}, {@link Events#TOKEN_CLAIMS_CHANGE} or
+     * {@link Events#IDENTIFIER_CHANGED} to end sessions on those too. A type
+     * not already requested is added to the events requested. Call before
+     * {@link #start}.
+     */
+    public SignalsReceiver endOn(List<String> events) {
+        if (events == null) throw new GnapError("config", "endOn needs a list of event types");
+        this.endOn = List.copyOf(events);
+        for (String type : events) if (!eventsRequested.contains(type)) eventsRequested.add(type);
+        return this;
+    }
+
+    /** The event types this receiver asks a new stream for, and adds to a reused one. */
+    public List<String> eventsRequested() { return List.copyOf(eventsRequested); }
+
+    /** The session index in use. */
+    public SessionIndex.Index sessionIndex() { return index; }
+
+    /**
+     * Marks a tracked session used now (see {@link SessionIndex.Index#touch});
+     * only an index given an idle timeout needs it.
+     */
+    public void touch(String localId) { index.touch(localId); }
 
     /** Add and Remove Subject. Default true. Set before {@link #start}. */
     public void setAddSubjects(boolean addSubjects) { this.addSubjects = addSubjects; }
@@ -120,7 +165,14 @@ public final class SignalsReceiver {
      * function supplied for it ({@code null} when there was none), so the
      * application can tell which credential was refused.
      */
-    public record Unauthorized(int status, String method, String url, String authorization) {}
+    public record Unauthorized(int status, String method, String url, String authorization) {
+        /** The Authorization header carries a token and is never printed. */
+        @Override
+        public String toString() {
+            return "Unauthorized[status=" + status + ", method=" + method + ", url=" + url
+                    + ", authorization=" + (authorization == null ? null : "<redacted>") + "]";
+        }
+    }
 
     /**
      * Called when the transmitter answers 401 to any of this receiver's calls,
@@ -154,6 +206,7 @@ public final class SignalsReceiver {
 
     public void track(SessionIndex.Tracked session) {
         SessionIndex.Tracked replaced;
+        SessionIndex.Index index = this.index;
         synchronized (index) {
             replaced = index.get(session.localId);
             index.add(session);
@@ -164,6 +217,7 @@ public final class SignalsReceiver {
 
     public void untrack(String localId) {
         SessionIndex.Tracked gone;
+        SessionIndex.Index index = this.index;
         synchronized (index) {
             gone = index.get(localId);
             index.remove(localId);
@@ -409,6 +463,7 @@ public final class SignalsReceiver {
                 }
                 if (event.ended) {
                     List<SessionIndex.Tracked> gone = new ArrayList<>();
+                    SessionIndex.Index index = this.index;
                     synchronized (index) {
                         for (String localId : sessions) {
                             SessionIndex.Tracked one = index.get(localId);
@@ -670,12 +725,18 @@ public final class SignalsReceiver {
         // index; nothing takes them the other way round.
         synchronized (added) {
             if (!added.contains(key)) return;
-            List<SessionIndex.Tracked> remaining;
+            // Another session of the same subject keeps it: found by the
+            // index's own lookup, so a shared store answers for every process.
+            SessionIndex.Index index = this.index;
+            List<String> remaining;
             synchronized (index) {
-                remaining = index.snapshot();
+                remaining = session.person != null && !session.person.isBlank()
+                        ? index.byPerson(session.person)
+                        : index.byEmail(session.email);
             }
-            for (SessionIndex.Tracked other : remaining) {
-                Map<String, Object> theirs = subjectOf(other);
+            for (String otherId : remaining) {
+                SessionIndex.Tracked other = index.get(otherId);
+                Map<String, Object> theirs = other == null ? null : subjectOf(other);
                 if (theirs != null && key.equals(Json.dumps(theirs))) return;
             }
             added.remove(key);
