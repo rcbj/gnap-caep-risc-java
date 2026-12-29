@@ -475,6 +475,22 @@ class SsfTest {
         }
     }
 
+    /** The stub's queue, acknowledgements and errors, put back so other tests see what they made. */
+    private static final class Saved {
+        final Map<String, String> queued = new LinkedHashMap<>(queue);
+        final List<String> ack = new ArrayList<>(acked);
+        final Map<String, Object> errors = new LinkedHashMap<>(errs);
+
+        void restore() {
+            queue.clear();
+            queue.putAll(queued);
+            acked.clear();
+            acked.addAll(ack);
+            errs.clear();
+            errs.putAll(errors);
+        }
+    }
+
     /** Polls the stub has answered; the headers function below counts them. */
     private static SignalsReceiver injecting(long interval, java.util.concurrent.atomic.AtomicInteger polls,
                                              java.util.function.Supplier<Throwable> fault) {
@@ -505,6 +521,7 @@ class SsfTest {
     void anErrorInAPollReachesEveryWaiterAsAnError() throws Exception {
         List<Map<String, Object>> savedStreams = new ArrayList<>(streams);
         int savedCreated = created;
+        Saved saved = new Saved();
         java.util.concurrent.atomic.AtomicInteger polls = new java.util.concurrent.atomic.AtomicInteger();
         java.util.concurrent.atomic.AtomicInteger failing = new java.util.concurrent.atomic.AtomicInteger();
         java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
@@ -547,6 +564,7 @@ class SsfTest {
             release.countDown();
             receiver.stop();
             restoreTransmitter(savedStreams, savedCreated);
+            saved.restore();
         }
     }
 
@@ -573,6 +591,7 @@ class SsfTest {
     void aCheckedExceptionThrownSneakilyReachesTheWaiters() throws Exception {
         List<Map<String, Object>> savedStreams = new ArrayList<>(streams);
         int savedCreated = created;
+        Saved saved = new Saved();
         java.util.concurrent.atomic.AtomicInteger polls = new java.util.concurrent.atomic.AtomicInteger();
         java.util.concurrent.atomic.AtomicBoolean fail = new java.util.concurrent.atomic.AtomicBoolean();
         java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
@@ -608,6 +627,7 @@ class SsfTest {
             release.countDown();
             receiver.stop();
             restoreTransmitter(savedStreams, savedCreated);
+            saved.restore();
         }
     }
 
@@ -630,6 +650,7 @@ class SsfTest {
     void thePollLoopKeepsPollingAfterAnError() throws Exception {
         List<Map<String, Object>> savedStreams = new ArrayList<>(streams);
         int savedCreated = created;
+        Saved saved = new Saved();
         java.util.concurrent.atomic.AtomicInteger polls = new java.util.concurrent.atomic.AtomicInteger();
         java.util.concurrent.atomic.AtomicInteger failing = new java.util.concurrent.atomic.AtomicInteger(3);
         SignalsReceiver receiver = injecting(20L, polls, () ->
@@ -641,6 +662,7 @@ class SsfTest {
         } finally {
             receiver.stop();
             restoreTransmitter(savedStreams, savedCreated);
+            saved.restore();
         }
     }
 
@@ -648,6 +670,7 @@ class SsfTest {
     void aVirtualMachineErrorStopsThePollLoop() throws Exception {
         List<Map<String, Object>> savedStreams = new ArrayList<>(streams);
         int savedCreated = created;
+        Saved saved = new Saved();
         java.util.concurrent.atomic.AtomicInteger polls = new java.util.concurrent.atomic.AtomicInteger();
         java.util.concurrent.atomic.AtomicInteger vm = new java.util.concurrent.atomic.AtomicInteger();
         SignalsReceiver receiver = injecting(20L, polls, () ->
@@ -666,6 +689,7 @@ class SsfTest {
         } finally {
             receiver.stop();
             restoreTransmitter(savedStreams, savedCreated);
+            saved.restore();
         }
     }
 
@@ -673,6 +697,7 @@ class SsfTest {
     void aHandlerThatThrowsAnErrorIsLoggedAndTheSetAcknowledged() throws Exception {
         List<Map<String, Object>> savedStreams = new ArrayList<>(streams);
         int savedCreated = created;
+        Saved saved = new Saved();
         java.util.concurrent.atomic.AtomicBoolean vm = new java.util.concurrent.atomic.AtomicBoolean();
         List<String> after = new java.util.concurrent.CopyOnWriteArrayList<>();
         SignalsReceiver receiver = receiver();
@@ -699,6 +724,7 @@ class SsfTest {
         } finally {
             receiver.stop();
             restoreTransmitter(savedStreams, savedCreated);
+            saved.restore();
         }
     }
 
