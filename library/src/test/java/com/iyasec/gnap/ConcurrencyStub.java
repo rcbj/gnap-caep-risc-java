@@ -120,6 +120,11 @@ final class ConcurrencyStub implements AutoCloseable {
         return GnapClient.create(GnapClient.resolve(body, Path.of(".")));
     }
 
+    /** The client nonce grant n was asked for with. */
+    String clientNonce(int grant) {
+        return clientNonces.get(grant);
+    }
+
     /** The finish hash the authorization server would send for grant n and this interact_ref. */
     String finishHash(int grant, String interactRef) {
         return Hashes.interactionHash(clientNonces.get(grant), "server-nonce-" + grant, interactRef, base + "/gnap");

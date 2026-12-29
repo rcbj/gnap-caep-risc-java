@@ -512,10 +512,15 @@ public final class GnapClient {
             throw new GnapError("protocol", "the grant response has no interaction finish nonce");
         }
         Continuation cont = continuation(answer.get("continue"), "continue");
+        // The id the application keeps (in a cookie or a URL) is an
+        // independent random value. The finish nonces are inputs of the
+        // interaction hash: they are kept only in the sealed entry and are
+        // never on the Pending handed out.
+        byte[] idBytes = new byte[32];
+        new SecureRandom().nextBytes(idBytes);
         Pending held = new Pending();
-        held.id = clientNonce;
-        held.clientNonce = clientNonce;
-        held.serverNonce = serverNonce;
+        held.id = Json.b64url(idBytes);
+        Arrays.fill(idBytes, (byte) 0);
         held.continuation = cont;
         held.continueNotBefore = System.currentTimeMillis() + (long) ((cont.wait == null ? 0 : cont.wait) * 1000);
         held.grantEndpoint = config.grantEndpoint;
@@ -523,7 +528,7 @@ public final class GnapClient {
         held.instanceId = instanceId;
         held.expectedSub = expectedSub;
         String slot = CacheSeal.slot(cacheKeys, PENDING, held.id);
-        Held sealed = new Held(sealPending(slot, held),
+        Held sealed = new Held(sealPending(slot, held, clientNonce, serverNonce),
                 expectedSub == null ? null : CacheSeal.slot(cacheKeys, PENDING_SUBJECT, expectedSub),
                 email == null ? null : CacheSeal.slot(cacheKeys, PENDING_EMAIL, email.toLowerCase(java.util.Locale.ROOT)),
                 held);
@@ -541,11 +546,11 @@ public final class GnapClient {
         return absolute > 0 ? Math.min(ttl, absolute) : ttl;
     }
 
-    private String sealPending(String slot, Pending item) {
+    private String sealPending(String slot, Pending item, String clientNonce, String serverNonce) {
         Map<String, Object> doc = new LinkedHashMap<>();
         doc.put("id", item.id);
-        doc.put("clientNonce", item.clientNonce);
-        doc.put("serverNonce", item.serverNonce);
+        doc.put("clientNonce", clientNonce);
+        doc.put("serverNonce", serverNonce);
         doc.put("continueUri", item.continuation.uri);
         doc.put("continueToken", item.continuation.accessToken);
         if (item.continuation.wait != null) doc.put("continueWait", item.continuation.wait);
@@ -1002,8 +1007,17 @@ public final class GnapClient {
     }
 
     public static final class Pending {
+        /** The id to keep and pass to {@link #finishRedirect}: an independent random value. */
         public String id;
+        /**
+         * Always null on a {@code Pending} this client hands out: the finish
+         * nonces stay inside the client's sealed entry. Kept so that code
+         * compiled against earlier versions still links.
+         */
+        @Deprecated
         public String clientNonce;
+        /** Always null on a {@code Pending} this client hands out; see {@link #clientNonce}. */
+        @Deprecated
         public String serverNonce;
         public Continuation continuation;
         public long continueNotBefore;

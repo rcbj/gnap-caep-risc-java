@@ -199,8 +199,9 @@ class TokenCacheTest {
             for (Map.Entry<String, Object> entry : pending.entrySet()) {
                 String envelope = envelopeOf(entry.getValue());
                 assertFalse(envelope.contains(started.pending.continuation.accessToken));
-                assertFalse(envelope.contains(started.pending.clientNonce));
-                assertFalse(envelope.contains(started.pending.serverNonce));
+                int g = ConcurrencyStub.grantOf(started.redirectUrl);
+                assertFalse(envelope.contains(stub.clientNonce(g)));
+                assertFalse(envelope.contains("server-nonce-" + g));
                 assertTrue(envelope.startsWith("{\"v\":1,"));
             }
         }
@@ -277,8 +278,21 @@ class TokenCacheTest {
         GnapClient.GrantResult started = gnap.requestGrant();
         String printed = started.toString() + started.pending + started.pending.continuation;
         assertFalse(printed.contains(started.pending.continuation.accessToken), printed);
-        assertFalse(printed.contains(started.pending.clientNonce), printed);
-        assertFalse(printed.contains(started.pending.serverNonce), printed);
+        int sent = ConcurrencyStub.grantOf(started.redirectUrl);
+        String nonce = stub.clientNonce(sent);
+        assertNotNull(nonce);
+        assertNotEquals(nonce, started.pending.id, "the pending id is an independent random value");
+        assertEquals(32, Json.b64urlDecode(started.pending.id).length);
+        assertNull(started.pending.clientNonce, "no nonce on the Pending handed out");
+        assertNull(started.pending.serverNonce);
+        assertFalse(printed.contains(nonce), printed);
+        assertFalse(printed.contains("server-nonce-" + sent), printed);
+        for (java.lang.reflect.Field field : GnapClient.Pending.class.getFields()) {
+            assertFalse(String.valueOf(field.get(started.pending)).contains(nonce), field.getName());
+        }
+        for (java.lang.reflect.Field field : GnapClient.GrantResult.class.getFields()) {
+            assertFalse(String.valueOf(field.get(started)).contains(nonce), field.getName());
+        }
         int n = ConcurrencyStub.grantOf(started.redirectUrl);
         String ref = "ref-eve-" + n;
         GnapClient.Finished done = gnap.finishRedirect(Map.of("hash", stub.finishHash(n, ref), "interact_ref", ref), List.of(started.pending.id));

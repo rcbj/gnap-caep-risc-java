@@ -8,7 +8,7 @@ title: State the client keeps
 
 | State | Where | Keyed by | Value | Lifetime |
 |---|---|---|---|---|
-| Grants in progress (between `requestGrant` and the finish) | `GnapClient`, in memory | A keyed hash of the pending id | Sealed with AES-256-GCM: the finish nonces and the continuation URI and token | `transactionTtlSec` (600 s), capped by `tokenCache.absoluteLifetimeSec`; at most 1,000 |
+| Grants in progress (between `requestGrant` and the finish) | `GnapClient`, in memory | A keyed hash of the pending id, an independent random value (32 bytes, base64url) that the application keeps | Sealed with AES-256-GCM: the finish nonces (kept only here; `Pending.clientNonce` and `serverNonce` are always null) and the continuation URI and token | `transactionTtlSec` (600 s), capped by `tokenCache.absoluteLifetimeSec`; at most 1,000 |
 | Finishes already used | `GnapClient`, in memory | A keyed hash of the interaction hash | none | The newest 1,000 |
 | Continuations revoked (`revoke`) | `GnapClient`, in memory | A keyed hash of the continuation URI | none | The newest 10,000 |
 | Rotations in flight | `GnapClient`, in memory | A keyed hash of the manage URI and token | The rotation's result, while it runs | Until the rotation answers |
