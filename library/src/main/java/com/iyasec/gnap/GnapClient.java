@@ -411,15 +411,16 @@ public final class GnapClient {
 
     /**
      * Has a Shared Signals receiver the application configured also end this
-     * client's grants in progress: each event in {@link Events#DEFAULT_ENDING}
+     * client's grants in progress: each event in {@link Events#CACHE_REVOKING}
      * that names a subject forgets the grants in progress that asked for it
      * ({@link #forgetPendingOf}). The receiver's own work (ending the tracked
-     * sessions, {@code onEndSessions}, Remove Subject) is unchanged. Call
+     * sessions on its {@code endOn} events, {@code onEndSessions}, Remove
+     * Subject) is unchanged. Call
      * before {@link SignalsReceiver#start}. Without a receiver nothing changes.
      */
     public void attach(SignalsReceiver receiver) {
         if (receiver == null) return;
-        for (String type : Events.DEFAULT_ENDING) {
+        for (String type : Events.CACHE_REVOKING) {
             receiver.on(type, event -> forgetPendingOf(event.subject == null ? null : event.subject.get("person")));
         }
     }

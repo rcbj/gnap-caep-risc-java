@@ -315,38 +315,87 @@ class TokenCacheTest {
 
     @Test
     void eachEndingEventRemovesExactlyItsSessionsThroughTheSharedStore() throws Exception {
-        List<String> types = List.of(Events.SESSION_REVOKED, Events.CREDENTIAL_CHANGE, Events.TOKEN_CLAIMS_CHANGE,
-                Events.SESSIONS_REVOKED, Events.ACCOUNT_DISABLED, Events.ACCOUNT_PURGED, Events.CREDENTIAL_COMPROMISE,
-                Events.IDENTIFIER_CHANGED);
+        assertEquals(List.of(Events.SESSION_REVOKED, Events.ACCOUNT_DISABLED, Events.ACCOUNT_PURGED,
+                Events.CREDENTIAL_COMPROMISE, Events.SESSIONS_REVOKED), Events.DEFAULT_ENDING, "the default is unchanged");
         assertTrue(Events.DEFAULT_EVENTS_REQUESTED.contains(Events.IDENTIFIER_CHANGED));
-        int jti = 0;
-        for (String type : types) {
-            SessionStore.Memory store = new SessionStore.Memory();
-            CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key(3)), "k1", key(4));
-            Set<String> endedA = ConcurrentHashMap.newKeySet();
-            Set<String> endedB = ConcurrentHashMap.newKeySet();
-            SignalsReceiver a = sharing(store, keys, endedA);
-            SignalsReceiver b = sharing(store, keys, endedB);
-            a.track(new SessionIndex.Tracked("A-ada-1", "ada", "ada@example.com", "sid-ada-1", null));
-            a.track(new SessionIndex.Tracked("A-ada-2", "ada", "ada@example.com", "sid-ada-2", null));
-            a.track(new SessionIndex.Tracked("A-bob-1", "bob", "bob@example.com", "sid-bob-1", null));
-            b.track(new SessionIndex.Tracked("B-ada-3", "ada", "ada@example.com", "sid-ada-3", null));
-            try {
-                emptyTheQueue();
-                b.start();
-                queueOnly("jti-each-" + (jti++), type, issSub("ada"));
-                b.pollOnce();
-            } finally {
-                b.stop();
+        for (String type : Events.DEFAULT_ENDING) endsThroughTheSharedStore(type, null, true);
+    }
+
+    private static final List<String> OPT_IN = List.of(Events.CREDENTIAL_CHANGE, Events.TOKEN_CLAIMS_CHANGE, Events.IDENTIFIER_CHANGED);
+
+    @Test
+    void credentialClaimsAndIdentifierChangesEndNoSessionByDefault() throws Exception {
+        for (String type : OPT_IN) endsThroughTheSharedStore(type, null, false);
+    }
+
+    @Test
+    void endOnOptsInToEndingSessionsOnTheOtherEvents() throws Exception {
+        for (String type : OPT_IN) endsThroughTheSharedStore(type, Events.CACHE_REVOKING, true);
+    }
+
+    private static int jti;
+
+    private static void endsThroughTheSharedStore(String type, List<String> endOn, boolean ends) throws Exception {
+        SessionStore.Memory store = new SessionStore.Memory();
+        CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key(3)), "k1", key(4));
+        Set<String> endedA = ConcurrentHashMap.newKeySet();
+        Set<String> endedB = ConcurrentHashMap.newKeySet();
+        SignalsReceiver a = sharing(store, keys, endedA);
+        SignalsReceiver b = sharing(store, keys, endedB);
+        if (endOn != null) b.endOn(endOn);
+        a.track(new SessionIndex.Tracked("A-ada-1", "ada", "ada@example.com", "sid-ada-1", null));
+        a.track(new SessionIndex.Tracked("A-ada-2", "ada", "ada@example.com", "sid-ada-2", null));
+        a.track(new SessionIndex.Tracked("A-bob-1", "bob", "bob@example.com", "sid-bob-1", null));
+        b.track(new SessionIndex.Tracked("B-ada-3", "ada", "ada@example.com", "sid-ada-3", null));
+        int before = store.size();
+        try {
+            synchronized (stub.queue) {
+                stub.queue.clear();
             }
+            b.start();
+            queueOnly("jti-each-" + (jti++), type, issSub("ada"));
+            b.pollOnce();
+        } finally {
+            b.stop();
+        }
+        assertTrue(endedA.isEmpty(), type);
+        assertNotNull(a.sessionIndex().get("A-bob-1"), type + ": another person's session stays");
+        assertEquals(List.of("A-bob-1"), a.sessionIndex().byPerson("bob"), type);
+        if (ends) {
             assertEquals(Set.of("A-ada-1", "A-ada-2", "B-ada-3"), endedB, type);
-            assertTrue(endedA.isEmpty(), type);
             assertNull(a.sessionIndex().get("A-ada-1"), type + ": the other process no longer finds it");
             assertNull(a.sessionIndex().get("B-ada-3"), type);
-            assertNotNull(a.sessionIndex().get("A-bob-1"), type + ": another person's session stays");
-            assertEquals(List.of("A-bob-1"), a.sessionIndex().byPerson("bob"), type);
             assertTrue(a.sessionIndex().byPerson("ada").isEmpty(), type);
+        } else {
+            assertTrue(endedB.isEmpty(), type + ": no session ends");
+            assertEquals(before, store.size(), type + ": the index is left alone");
+            assertEquals(List.of("A-ada-1", "A-ada-2", "B-ada-3"), a.sessionIndex().byPerson("ada"), type);
         }
+    }
+
+    @Test
+    void aCredentialChangeForgetsGrantsInProgressWithoutEndingSessions() throws Exception {
+        GnapClient gnap = stub.client(null);
+        GnapClient.GrantResult ada = gnap.requestGrant(null, null, "ada", true);
+        Set<String> ended = ConcurrentHashMap.newKeySet();
+        SignalsReceiver receiver = new SignalsReceiver(stub.base, (ids, event) -> ended.addAll(ids), Map.of(), null, 60_000L);
+        receiver.setOnError(line -> { });
+        receiver.setAddSubjects(false);
+        gnap.attach(receiver);
+        receiver.track(new SessionIndex.Tracked("L-ada", "ada", null, null, null));
+        try {
+            receiver.start();
+            queueOnly("jti-cred", Events.CREDENTIAL_CHANGE, issSub("ada"));
+            receiver.pollOnce();
+        } finally {
+            receiver.stop();
+        }
+        assertTrue(ended.isEmpty());
+        assertNotNull(receiver.sessionIndex().get("L-ada"));
+        int n = ConcurrencyStub.grantOf(ada.redirectUrl);
+        String ref = "ref-ada-" + n;
+        assertThrows(GnapError.class,
+                () -> gnap.finishRedirect(Map.of("hash", stub.finishHash(n, ref), "interact_ref", ref), List.of(ada.pending.id)));
     }
 
     @Test

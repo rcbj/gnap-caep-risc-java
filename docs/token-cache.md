@@ -54,15 +54,15 @@ receiver.start();
 
 ## Revocation on Shared Signals
 
-When the application has configured and started a `SignalsReceiver`, these events end the sessions they name. The receiver calls your `onEndSessions`, removes them from the session index through its store (so every process that shares the store sees it), and sends Remove Subject when the person has no session left:
+When the application has configured and started a `SignalsReceiver`, the events in its `endOn` list end the sessions they name. The receiver calls your `onEndSessions`, removes those sessions from the session index through its store (so every process that shares the store sees it), and sends Remove Subject when the person has no session left. The default list, `Events.DEFAULT_ENDING`, is the same as in earlier versions:
 
-| Event | Sessions ended |
+| Event | Sessions ended by default |
 |---|---|
 | CAEP `session-revoked` | The provider session (`sid`) the subject names; every session of the person when it names none |
-| CAEP `credential-change`, `token-claims-change` | Every session of the person: the next request signs in again and gets a grant that reflects the change |
-| RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, `identifier-changed` | Every session of the person |
+| RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | Every session of the person |
+| CAEP `credential-change`, `token-claims-change`, RISC `identifier-changed` | None. Opt in with `receiver.endOn(Events.CACHE_REVOKING)` (or your own list) before `start` |
 
-`identifier-changed` is in the events a new stream requests. `gnap.attach(receiver)` also has these events forget the grants in progress that asked for that person (`requestGrant(…, expectedSub, …)`), so an approval that comes back after the revocation is refused; `forgetPendingOf(subject)` does the same by hand. Other events are delivered to your handlers and change nothing.
+`identifier-changed` is in the events a new stream requests. All eight events (`Events.CACHE_REVOKING`) remove the client's cached state for the subject: `gnap.attach(receiver)` has each of them forget the grants in progress that asked for that person (`requestGrant(…, expectedSub, …)`), so an approval that comes back after the event is refused. `forgetPendingOf(subject)` does the same by hand. A session index entry is removed only when its session ends, because without the entry a later revocation could not reach that session. Other events are delivered to your handlers and change nothing.
 
 ## Upgrading
 

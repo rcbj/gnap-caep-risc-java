@@ -229,12 +229,11 @@ class SsfTest {
                 "session", Map.of("format", "opaque", "id", "IDP-A1")), null, pair);
         deliver(Events.CREDENTIAL_CHANGE, Map.of("format", "iss_sub", "iss", base, "sub", "urn:uuid:bob"), Map.of("credential_type", "password"), pair);
         receiver.pollOnce();
-        // A credential change ends the person's sessions too (docs/token-cache.md).
-        assertEquals(List.of(List.of("L-a1"), List.of("L-b1")), ended);
+        assertEquals(List.of(List.of("L-a1")), ended);
         assertEquals(2, seen.size());
         assertTrue(seen.get(0).ended);
         assertEquals(Events.CREDENTIAL_CHANGE, seen.get(1).type);
-        assertTrue(seen.get(1).ended);
+        assertFalse(seen.get(1).ended);
         Map<String, Object> poll = signed.stream().filter(item -> String.valueOf(item.get("url")).contains("/ssf/poll/")).findFirst().orElseThrow();
         assertEquals("POST", poll.get("method"));
         assertTrue(String.valueOf(poll.get("body")).contains("maxEvents"));

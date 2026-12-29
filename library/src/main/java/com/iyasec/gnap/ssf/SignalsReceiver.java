@@ -52,7 +52,7 @@ public final class SignalsReceiver {
     private final Map<String, Object> tls;
     private final Function<Map<String, Object>, Map<String, String>> headers;
     private final List<String> eventsRequested;
-    private final List<String> endOn;
+    private volatile List<String> endOn;
     private final String description;
     private final long pollIntervalMs;
     private final int maxEvents;
@@ -103,7 +103,7 @@ public final class SignalsReceiver {
         this.tls = tls == null ? Map.of() : tls;
         this.headers = headers;
         this.eventsRequested = new ArrayList<>(Events.DEFAULT_EVENTS_REQUESTED);
-        this.endOn = new ArrayList<>(Events.DEFAULT_ENDING);
+        this.endOn = List.copyOf(Events.DEFAULT_ENDING);
         this.description = null;
         this.pollIntervalMs = pollIntervalMs == null ? 5000 : pollIntervalMs;
         this.maxEvents = 50;
@@ -124,6 +124,21 @@ public final class SignalsReceiver {
     public void useSessionIndex(SessionIndex.Index index) {
         if (index == null) throw new GnapError("config", "the session index is required");
         this.index = index;
+    }
+
+    /**
+     * The event types that end the sessions they name ({@code onEndSessions}
+     * and removal from the index). The default is {@link Events#DEFAULT_ENDING};
+     * add {@link Events#CREDENTIAL_CHANGE}, {@link Events#TOKEN_CLAIMS_CHANGE} or
+     * {@link Events#IDENTIFIER_CHANGED} to end sessions on those too. A type
+     * not already requested is added to the events requested. Call before
+     * {@link #start}.
+     */
+    public SignalsReceiver endOn(List<String> events) {
+        if (events == null) throw new GnapError("config", "endOn needs a list of event types");
+        this.endOn = List.copyOf(events);
+        for (String type : events) if (!eventsRequested.contains(type)) eventsRequested.add(type);
+        return this;
     }
 
     /** The session index in use. */
