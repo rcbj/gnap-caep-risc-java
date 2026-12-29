@@ -43,6 +43,14 @@ import java.util.regex.Pattern;
  * while a session of theirs is tracked. {@link #start} is atomic: concurrent
  * callers start one stream and one poll loop. Configure it
  * ({@link #setAddSubjects}, {@link #usePep}, {@link #on}) before {@link #start}.
+ *
+ * <p>Failures: a poll that fails in any way reports the PEP's stream down and reaches
+ * every caller waiting on that poll as an error (a {@link GnapError}, the failure its
+ * cause); the poll loop logs it, backs off and polls again. Only a
+ * {@link VirtualMachineError} stops the loop: the receiver is marked stopped, the
+ * PEP's stream reported down, and the error rethrown. A handler, {@code onEndSessions}
+ * or {@code onUnauthorized} that throws is logged and the SET is still acknowledged;
+ * a {@link VirtualMachineError} from one fails the poll, and the SET is delivered again.
  */
 public final class SignalsReceiver {
     public static final String POLL = "urn:ietf:rfc:8936";
@@ -146,7 +154,9 @@ public final class SignalsReceiver {
         on(Pep.POLICIES_CHANGED_EVENT, event -> {
             try {
                 pep.onPolicyEvent(EmbeddedPep.toJson(event.payload));
-            } catch (Exception err) {
+            } catch (VirtualMachineError err) {
+                throw err;
+            } catch (Throwable err) {
                 Caught.error(err);
             }
         });
@@ -269,6 +279,15 @@ public final class SignalsReceiver {
             Caught.error(err);
             future.completeExceptionally(err);
             throw err;
+        } catch (Throwable err) {
+            // Anything else a poll throws reaches every waiter as an error, and the stream is
+            // reported down; a VirtualMachineError is rethrown as it is.
+            notePep(EventStream.DOWN);
+            Caught.error(err);
+            GnapError wrapped = new GnapError("ssf", "the poll failed: " + err, err);
+            future.completeExceptionally(wrapped);
+            if (err instanceof VirtualMachineError vm) throw vm;
+            throw wrapped;
         } finally {
             synchronized (gate) {
                 if (inflight == future) inflight = null;
@@ -307,7 +326,16 @@ public final class SignalsReceiver {
         long delay = pollIntervalMs;
         try {
             if (pollOnce()) delay = 0;
-        } catch (Exception err) {
+        } catch (VirtualMachineError err) {
+            // The one kind the loop does not survive: it stops, the PEP hears the stream is
+            // down, and the error goes on to the thread.
+            Caught.error(err);
+            synchronized (pepGate) {
+                running = false;
+                notePep(EventStream.DOWN);
+            }
+            throw err;
+        } catch (Throwable err) {
             Caught.warn(err);
             // A 401 the application was told about: its new credential is tried at
             // the normal interval, not after the failure back-off.
@@ -403,7 +431,11 @@ public final class SignalsReceiver {
             if (ends) {
                 try {
                     onEnd.accept(sessions, event);
-                } catch (Exception err) {
+                } catch (VirtualMachineError err) {
+                    throw err;
+                } catch (Throwable err) {
+                    // The application's fault, not the SET's: it is logged and the SET is
+                    // still acknowledged. A VirtualMachineError fails the poll instead.
                     Caught.error(err);
                     event.ended = false;
                 }
@@ -423,8 +455,13 @@ public final class SignalsReceiver {
             if (handlers.get(entry.getKey()) != null) both.addAll(handlers.get(entry.getKey()));
             if (handlers.get("*") != null) both.addAll(handlers.get("*"));
             for (Consumer<Event> handler : both) {
-                try { handler.accept(event); } catch (Exception ignored) {
-                    Caught.error(ignored);
+                try {
+                    handler.accept(event);
+                } catch (VirtualMachineError err) {
+                    throw err;
+                } catch (Throwable err) {
+                    // As onEnd: logged, the SET still acknowledged, the next handler still called.
+                    Caught.error(err);
                 }
             }
         }
@@ -526,7 +563,9 @@ public final class SignalsReceiver {
             }
             try {
                 told.accept(new Unauthorized(answer.status, method, url, authorization));
-            } catch (Exception err) {
+            } catch (VirtualMachineError err) {
+                throw err;
+            } catch (Throwable err) {
                 Caught.warn(err);
             }
         }

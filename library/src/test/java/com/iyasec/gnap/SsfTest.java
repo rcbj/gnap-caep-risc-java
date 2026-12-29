@@ -475,6 +475,155 @@ class SsfTest {
         }
     }
 
+    /** Polls the stub has answered; the headers function below counts them. */
+    private static SignalsReceiver injecting(long interval, java.util.concurrent.atomic.AtomicInteger polls,
+                                             java.util.function.Supplier<Throwable> fault) {
+        return new SignalsReceiver(base, (ids, event) -> { }, null, request -> {
+            if (String.valueOf(request.get("url")).contains("/ssf/poll/")) {
+                polls.incrementAndGet();
+                Throwable thrown = fault.get();
+                if (thrown instanceof Error error) throw error;
+            }
+            return Map.of("authorization", "GNAP app-token");
+        }, interval);
+    }
+
+    private static void await(java.util.function.BooleanSupplier condition, String what) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 10_000;
+        while (!condition.getAsBoolean()) {
+            assertTrue(System.currentTimeMillis() < deadline, what);
+            Thread.sleep(10);
+        }
+    }
+
+    @Test
+    void anErrorInAPollReachesEveryWaiterAsAnError() throws Exception {
+        List<Map<String, Object>> savedStreams = new ArrayList<>(streams);
+        int savedCreated = created;
+        java.util.concurrent.atomic.AtomicInteger polls = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger failing = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean blockOnce = new java.util.concurrent.atomic.AtomicBoolean();
+        SignalsReceiver receiver = injecting(60_000L, polls, () -> {
+            if (failing.getAndUpdate(n -> Math.max(0, n - 1)) == 0) return null;
+            if (blockOnce.compareAndSet(true, false)) {
+                entered.countDown();
+                try {
+                    release.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException err) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return new AssertionError("injected");
+        });
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            receiver.start();
+            failing.set(2);
+            blockOnce.set(true);
+            java.util.concurrent.Future<Boolean> owner = pool.submit(receiver::pollOnce);
+            assertTrue(entered.await(10, java.util.concurrent.TimeUnit.SECONDS), "the first poll is in flight");
+            java.util.concurrent.Future<Boolean> waiter = pool.submit(receiver::pollOnce);
+            Thread.sleep(300);
+            release.countDown();
+            for (java.util.concurrent.Future<Boolean> caller : List.of(owner, waiter)) {
+                java.util.concurrent.ExecutionException err = assertThrows(java.util.concurrent.ExecutionException.class,
+                        () -> caller.get(10, java.util.concurrent.TimeUnit.SECONDS));
+                GnapError gnap = assertInstanceOfGnap(err.getCause());
+                assertEquals("ssf", gnap.code);
+                assertTrue(gnap.getCause() instanceof AssertionError, String.valueOf(gnap.getCause()));
+            }
+            failing.set(0);
+            assertFalse(receiver.pollOnce(), "a poll after the failure succeeds");
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            receiver.stop();
+            restoreTransmitter(savedStreams, savedCreated);
+        }
+    }
+
+    private static GnapError assertInstanceOfGnap(Throwable err) {
+        assertTrue(err instanceof GnapError, String.valueOf(err));
+        return (GnapError) err;
+    }
+
+    @Test
+    void thePollLoopKeepsPollingAfterAnError() throws Exception {
+        List<Map<String, Object>> savedStreams = new ArrayList<>(streams);
+        int savedCreated = created;
+        java.util.concurrent.atomic.AtomicInteger polls = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger failing = new java.util.concurrent.atomic.AtomicInteger(3);
+        SignalsReceiver receiver = injecting(20L, polls, () ->
+                failing.getAndUpdate(n -> Math.max(0, n - 1)) > 0 ? new AssertionError("injected") : null);
+        try {
+            receiver.start();
+            await(() -> failing.get() == 0 && polls.get() >= 6, "the loop polled again after three failed polls");
+        } finally {
+            receiver.stop();
+            restoreTransmitter(savedStreams, savedCreated);
+        }
+    }
+
+    @Test
+    void aVirtualMachineErrorStopsThePollLoop() throws Exception {
+        List<Map<String, Object>> savedStreams = new ArrayList<>(streams);
+        int savedCreated = created;
+        java.util.concurrent.atomic.AtomicInteger polls = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger vm = new java.util.concurrent.atomic.AtomicInteger();
+        SignalsReceiver receiver = injecting(20L, polls, () ->
+                vm.getAndUpdate(n -> Math.max(0, n - 1)) > 0 ? new OutOfMemoryError("injected") : null);
+        try {
+            receiver.start();
+            await(() -> polls.get() >= 2, "the loop is polling");
+            vm.set(1);
+            await(() -> vm.get() == 0, "the loop met the error");
+            Thread.sleep(300);
+            int stopped = polls.get();
+            Thread.sleep(500);
+            assertEquals(stopped, polls.get(), "the loop polls no more");
+            vm.set(1);
+            assertThrows(OutOfMemoryError.class, receiver::pollOnce);
+        } finally {
+            receiver.stop();
+            restoreTransmitter(savedStreams, savedCreated);
+        }
+    }
+
+    @Test
+    void aHandlerThatThrowsAnErrorIsLoggedAndTheSetAcknowledged() throws Exception {
+        List<Map<String, Object>> savedStreams = new ArrayList<>(streams);
+        int savedCreated = created;
+        java.util.concurrent.atomic.AtomicBoolean vm = new java.util.concurrent.atomic.AtomicBoolean();
+        List<String> after = new java.util.concurrent.CopyOnWriteArrayList<>();
+        SignalsReceiver receiver = receiver();
+        receiver.on(Events.TOKEN_CLAIMS_CHANGE, event -> {
+            if (vm.get()) throw new StackOverflowError("injected");
+            throw new AssertionError("injected");
+        });
+        receiver.on(Events.TOKEN_CLAIMS_CHANGE, event -> after.add(event.jti));
+        try {
+            receiver.start();
+            String jti = deliver(Events.TOKEN_CLAIMS_CHANGE, Map.of("format", "email", "email", "nobody@example.com"), null, pair);
+            receiver.pollOnce();
+            assertTrue(after.contains(jti), "the next handler is still called");
+            receiver.pollOnce();
+            assertTrue(acked.contains(jti), "the SET is acknowledged");
+            vm.set(true);
+            String again = deliver(Events.TOKEN_CLAIMS_CHANGE, Map.of("format", "email", "email", "nobody@example.com"), null, pair);
+            assertThrows(StackOverflowError.class, receiver::pollOnce);
+            vm.set(false);
+            assertTrue(queue.containsKey(again), "the SET is delivered again");
+            receiver.pollOnce();
+            receiver.pollOnce();
+            assertTrue(acked.contains(again));
+        } finally {
+            receiver.stop();
+            restoreTransmitter(savedStreams, savedCreated);
+        }
+    }
+
     private static SignalsReceiver receiver() {
         return new SignalsReceiver(base, (ids, event) -> { }, null, request -> Map.of("authorization", "GNAP app-token"), 60_000L);
     }
