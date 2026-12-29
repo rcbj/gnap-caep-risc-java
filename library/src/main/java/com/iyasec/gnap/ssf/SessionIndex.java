@@ -164,9 +164,16 @@ public final class SessionIndex {
                     if (edit(name[0], name[1], ids -> ids.add(kept.localId), false)) added.add(name);
                 }
             } catch (GnapError err) {
+                // A list it cannot open, or a store too contended to update:
+                // nothing of this add is left behind, and the caller may retry.
                 Caught.warn(err);
                 rollBack(added, kept.localId);
                 throw new GnapError("cache", "the session could not be tracked now; try again", err);
+            } catch (RuntimeException err) {
+                // A key provider's own failure propagates, after the rollback.
+                Caught.warn(err);
+                rollBack(added, kept.localId);
+                throw err;
             }
             String before = null;
             boolean written = false;
@@ -178,27 +185,27 @@ public final class SessionIndex {
                 rollBack(added, kept.localId);
                 throw new GnapError("cache", "the session could not be tracked now (too many concurrent writers); try again");
             }
-            // Written again (a fresh envelope) now that the session exists, so a
-            // lookup that pruned the name in between, seeing no session yet,
-            // either sees this write and keeps it, or is followed by it.
+            // The session is stored: from here on the add returns normally.
+            // Each list is written again (a fresh revision) now that the
+            // session exists, so a lookup that pruned the name in between,
+            // seeing no session yet, either sees this write and keeps the
+            // name, or is followed by it.
             for (String[] name : names) {
                 if (name[1] == null || name[1].isEmpty()) continue;
                 try {
                     edit(name[0], name[1], ids -> ids.add(kept.localId), true);
-                } catch (GnapError err) {
-                    // Opened a moment ago; the name written then still stands.
+                } catch (RuntimeException err) {
+                    // Written in the first phase; that name still stands.
                     Caught.warn(err);
                 }
             }
-            Entry replaced = before == null ? null : decodeEntry(slot, before).entry;
-            if (replaced != null) {
-                try {
-                    unlist(replaced.tracked, kept);
-                } catch (GnapError err) {
-                    // A list this process cannot open keeps the old name, and a
-                    // lookup by a process that can open it prunes it.
-                    Caught.warn(err);
-                }
+            try {
+                Entry replaced = before == null ? null : decodeEntry(slot, before).entry;
+                if (replaced != null) unlist(replaced.tracked, kept);
+            } catch (RuntimeException err) {
+                // A list this process cannot open or update keeps the old name,
+                // and a lookup prunes it.
+                Caught.warn(err);
             }
         }
 
@@ -231,7 +238,7 @@ public final class SessionIndex {
                 }
                 return;
             }
-            throw new IllegalStateException("the session index could not remove a session; too many concurrent writers");
+            throw new GnapError("cache", "the session index could not remove a session (too many concurrent writers); try again");
         }
 
         /**
@@ -367,10 +374,10 @@ public final class SessionIndex {
                 boolean changed = !ids.equals(before);
                 if (raw == null && ids.isEmpty()) return false;
                 if (raw != null && !changed && !ids.isEmpty() && !force && read.status == CacheSeal.Status.OPENED) return false;
-                String next = ids.isEmpty() ? null : encode(namespace, slot, Json.dumps(new ArrayList<>(ids)));
+                String next = ids.isEmpty() ? null : encode(namespace, slot, listJson(ids));
                 if (store.compareAndSet(key, raw, next)) return changed;
             }
-            throw new IllegalStateException("the session index could not update an entry; too many concurrent writers");
+            throw new GnapError("cache", "the session index could not update an entry (too many concurrent writers); try again");
         }
 
         private String slot(String namespace, String id) {
@@ -436,7 +443,10 @@ public final class SessionIndex {
             Decoded decoded = decode(namespace, slot, raw);
             if (decoded.status != CacheSeal.Status.OPENED) return new ListRead(decoded.status, List.of());
             try {
-                List<Object> items = Json.list(Json.parse(decoded.json));
+                Object parsed = Json.parse(decoded.json);
+                // {"rev":…,"ids":[…]}; a bare array is the earlier form.
+                Map<String, Object> doc = Json.map(parsed);
+                List<Object> items = doc != null ? Json.list(doc.get("ids")) : Json.list(parsed);
                 List<String> out = new ArrayList<>();
                 if (items != null) for (Object item : items) if (item instanceof String id) out.add(id);
                 return new ListRead(CacheSeal.Status.OPENED, out);
@@ -445,6 +455,23 @@ public final class SessionIndex {
                 return new ListRead(CacheSeal.Status.INVALID, List.of());
             }
         }
+
+        /**
+         * A list's value: its names and a random revision, so that no two
+         * writes are the same bytes, sealed or not. A compare-and-set
+         * against a value read before another writer's change then always
+         * fails, even when that change put the same names back.
+         */
+        private static String listJson(java.util.Collection<String> ids) {
+            byte[] rev = new byte[16];
+            REVISIONS.nextBytes(rev);
+            Map<String, Object> doc = new LinkedHashMap<>();
+            doc.put("rev", Json.b64url(rev));
+            doc.put("ids", new ArrayList<>(ids));
+            return Json.dumps(doc);
+        }
+
+        private static final java.security.SecureRandom REVISIONS = new java.security.SecureRandom();
 
         private static String entryJson(Tracked tracked, long createdAt, long lastUsedAt) {
             Map<String, Object> doc = new LinkedHashMap<>();

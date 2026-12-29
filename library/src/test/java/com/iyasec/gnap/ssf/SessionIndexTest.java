@@ -154,6 +154,127 @@ class SessionIndexTest {
         assertNotNull(good.get("s1"));
     }
 
+    /** A store that runs a hook before each compare-and-set, by key. */
+    static class Hooked implements SessionStore {
+        final SessionStore.Memory inner = new SessionStore.Memory();
+        volatile java.util.function.BiPredicate<String, String> beforeCas = (key, next) -> true;
+        @Override public String get(String key) { return inner.get(key); }
+        @Override public void put(String key, String value) { inner.put(key, value); }
+        @Override public void remove(String key) { inner.remove(key); }
+        @Override public List<String> keys(String prefix) { return inner.keys(prefix); }
+        @Override public boolean compareAndSet(String key, String expected, String next) {
+            if (!beforeCas.test(key, next)) return false;
+            return inner.compareAndSet(key, expected, next);
+        }
+    }
+
+    /**
+     * Without a key provider the values are plain JSON, so a list written
+     * again with the same names would be the same bytes. A lookup that read
+     * the list before an add stored its session, and pruned the new name as
+     * stale, must not win its compare-and-set after the add wrote the list
+     * again: the revision in every list value makes that write differ.
+     */
+    @Test
+    void aPruneInterleavedWithAnAddOverAPlainStoreKeepsTheNewName() throws Exception {
+        Hooked store = new Hooked();
+        SessionIndex.Index index = new SessionIndex.Index(store, null);
+        java.util.concurrent.CountDownLatch listed = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch lookupAtCas = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch addDone = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger addCas = new java.util.concurrent.atomic.AtomicInteger();
+        Thread[] adder = new Thread[1];
+        Thread[] looker = new Thread[1];
+        store.beforeCas = (key, next) -> {
+            try {
+                if (Thread.currentThread() == adder[0]) {
+                    int n = addCas.incrementAndGet();
+                    if (key.startsWith("session/")) assertTrue(lookupAtCas.await(10, TimeUnit.SECONDS));
+                    return true;
+                }
+                if (Thread.currentThread() == looker[0] && key.startsWith("person/")) {
+                    lookupAtCas.countDown();
+                    assertTrue(addDone.await(10, TimeUnit.SECONDS));
+                }
+                return true;
+            } catch (InterruptedException err) {
+                throw new IllegalStateException(err);
+            }
+        };
+        java.util.concurrent.atomic.AtomicReference<Throwable> failed = new java.util.concurrent.atomic.AtomicReference<>();
+        adder[0] = new Thread(() -> {
+            try {
+                index.add(new SessionIndex.Tracked("s-new", "ada", null, null, null));
+            } catch (Throwable err) {
+                failed.set(err);
+            } finally {
+                addDone.countDown();
+            }
+        });
+        looker[0] = new Thread(() -> {
+            try {
+                // Starts once the add has listed the name and not yet stored the session.
+                while (store.inner.keys("person/").isEmpty()) Thread.onSpinWait();
+                index.byPerson("ada");
+            } catch (Throwable err) {
+                failed.set(err);
+            }
+        });
+        // The look-up must reach its compare-and-set before the add stores the session.
+        looker[0].start();
+        adder[0].start();
+        adder[0].join(20_000);
+        looker[0].join(20_000);
+        assertNull(failed.get(), String.valueOf(failed.get()));
+        store.beforeCas = (key, next) -> true;
+        assertNotNull(index.get("s-new"));
+        assertEquals(List.of("s-new"), index.byPerson("ada"), "the new session stays listed");
+    }
+
+    @Test
+    void aStoreTooContendedForTheListsRefusesTheAddAndLeavesNothing() {
+        Hooked store = new Hooked();
+        store.beforeCas = (key, next) -> !key.startsWith("sid/");
+        SessionIndex.Index index = new SessionIndex.Index(store, shared());
+        GnapError refused = assertThrows(GnapError.class,
+                () -> index.add(new SessionIndex.Tracked("s1", "ada", "ada@example.com", "sid-1", null)));
+        assertTrue(refused.getMessage().contains("try again"), refused.getMessage());
+        assertEquals(0, store.inner.size(), "the person and email names were taken back out, and no session was stored");
+    }
+
+    @Test
+    void contentionAfterTheSessionIsStoredDoesNotFailTheAdd() {
+        Hooked store = new Hooked();
+        SessionIndex.Index index = new SessionIndex.Index(store, shared());
+        java.util.concurrent.atomic.AtomicBoolean stored = new java.util.concurrent.atomic.AtomicBoolean();
+        store.beforeCas = (key, next) -> {
+            if (key.startsWith("session/")) {
+                stored.set(true);
+                return true;
+            }
+            return !stored.get();
+        };
+        index.add(new SessionIndex.Tracked("s1", "ada", null, "sid-1", null));
+        store.beforeCas = (key, next) -> true;
+        assertNotNull(index.get("s1"));
+        assertEquals(List.of("s1"), index.byPerson("ada"));
+        assertEquals(List.of("s1"), index.byIdpSession("sid-1"));
+        // Re-tracking under another person, with every list write failing after the session write.
+        stored.set(false);
+        store.beforeCas = (key, next) -> {
+            if (key.startsWith("session/")) {
+                stored.set(true);
+                return true;
+            }
+            return !stored.get();
+        };
+        index.add(new SessionIndex.Tracked("s1", "bob", null, "sid-1", null));
+        store.beforeCas = (key, next) -> true;
+        assertEquals("bob", index.get("s1").person);
+        assertEquals(List.of("s1"), index.byPerson("bob"));
+        assertTrue(index.byPerson("ada").isEmpty(), "the old name is pruned by the lookup");
+    }
+
     @Test
     void withoutAProviderTheStoreWorksAsBeforeInPlainJson() {
         Recording store = new Recording();
