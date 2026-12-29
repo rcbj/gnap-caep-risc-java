@@ -54,13 +54,13 @@ The demo drops its client grant only when the refused header still carries that 
 
 The receiver tells the transmitter which people are signed in here, so the stream carries events about them.
 
-- **Sign-in.** `track` calls Add Subject (`add_subject_endpoint`, body `stream_id`, `subject`, `verified: true`) for a person not yet accepted. The subject is `iss_sub` with the transmitter's issuer when the person identifier is non-empty. A person with no issuer is not sent. Otherwise the subject is `email`, lowercased. A person tracked before `start` is added by `start`.
+- **Sign-in.** Call `track` before you issue the session cookie. If it throws (a `GnapError` saying "try again": the session index could not keep the session), end that session and fail the sign-in rather than keep a session no revocation can reach. `track` calls Add Subject (`add_subject_endpoint`, body `stream_id`, `subject`, `verified: true`) for a person not yet accepted. The subject is `iss_sub` with the transmitter's issuer when the person identifier is non-empty. A person with no issuer is not sent. Otherwise the subject is `email`, lowercased. A person tracked before `start` is added by `start`.
 - **Sign-out.** `untrack`, and an event that ends a sign-in, calls Remove Subject when no other tracked sign-in maps to that subject and the transmitter accepted it. Re-tracking the same local id keeps the person.
 - **Failures.** A refusal is reported once, with the subject format and no identifier, and is not retried. A missing endpoint means no call. The sign-in still completes.
 - **Turning it off.** `ssf.addSubjects: false` (default `true`) turns it off. The value must be a boolean when a transmitter is configured.
 - **The PEP's events.** When the embedded PEP wants policy events, `start` also adds the application, `{format: opaque, id: <application>}`, first, and never removes it.
 - **Expired sign-ins.** A tracked sign-in that expires without `untrack` stays subscribed at the transmitter.
-- **The demo.** It tracks every browser session under its cookie id. Logout untracks the same id. Its cookies are `gnap_caep_risc_java_sid` (the session) and `gnap_caep_risc_java_pending` (a sign-in in flight): browsers do not separate cookies by port, so a generic name would be overwritten by another demo on the same host.
+- **The demo.** It tracks every browser session under its cookie id, before it sets the cookie, and fails the sign-in when tracking fails. Logout untracks the same id. Its cookies are `gnap_caep_risc_java_sid` (the session) and `gnap_caep_risc_java_pending` (a sign-in in flight): browsers do not separate cookies by port, so a generic name would be overwritten by another demo on the same host.
 
 ## Thread safety
 
