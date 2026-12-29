@@ -161,6 +161,9 @@ public final class SessionIndex {
             try {
                 for (String[] name : names) {
                     if (name[1] == null || name[1].isEmpty()) continue;
+                    // Only a name this add put in is rolled back. A name that was
+                    // listed already (the same session tracked again) belongs to
+                    // the session stored before, and a rollback leaves it.
                     if (edit(name[0], name[1], ids -> ids.add(kept.localId), false)) added.add(name);
                 }
             } catch (GnapError err) {
@@ -185,7 +188,6 @@ public final class SessionIndex {
                 rollBack(added, kept.localId);
                 throw new GnapError("cache", "the session could not be tracked now (too many concurrent writers); try again");
             }
-            // The session is stored: from here on the add returns normally.
             // Each list is written again (a fresh revision) now that the
             // session exists, so a lookup that pruned the name in between,
             // seeing no session yet, either sees this write and keeps the
@@ -195,10 +197,18 @@ public final class SessionIndex {
                 try {
                     edit(name[0], name[1], ids -> ids.add(kept.localId), true);
                 } catch (RuntimeException err) {
-                    // Written in the first phase; that name still stands.
+                    // A lookup may have pruned the name since the first phase,
+                    // so the session might not be listed: a session no
+                    // revocation can find is not kept. It is deleted (unless
+                    // another writer replaced it meanwhile), the names this add
+                    // put in are taken out, and the caller may retry.
                     Caught.warn(err);
+                    store.compareAndSet("session/" + slot, value, null);
+                    rollBack(added, kept.localId);
+                    throw new GnapError("cache", "the session could not be tracked now; try again", err);
                 }
             }
+            // The session is stored and listed: from here on the add returns normally.
             try {
                 Entry replaced = before == null ? null : decodeEntry(slot, before).entry;
                 if (replaced != null) unlist(replaced.tracked, kept);
@@ -227,11 +237,10 @@ public final class SessionIndex {
                 String before = store.get("session/" + slot);
                 if (before == null) return;
                 if (!store.compareAndSet("session/" + slot, before, null)) continue;
-                Entry gone = decodeEntry(slot, before).entry;
-                if (gone == null) return;
                 try {
-                    unlist(gone.tracked, null);
-                } catch (GnapError err) {
+                    Entry gone = decodeEntry(slot, before).entry;
+                    if (gone != null) unlist(gone.tracked, null);
+                } catch (RuntimeException err) {
                     // The session is gone; a list this process cannot open
                     // keeps its name until a lookup prunes it.
                     Caught.warn(err);

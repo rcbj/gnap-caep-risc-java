@@ -242,37 +242,61 @@ class SessionIndexTest {
         assertEquals(0, store.inner.size(), "the person and email names were taken back out, and no session was stored");
     }
 
+    /**
+     * The lists are written again after the session is stored, because a
+     * lookup may have pruned a name in between. When that write fails the
+     * session might be unlisted, out of reach of any revocation: it is not
+     * kept, and the add fails retryably.
+     */
     @Test
-    void contentionAfterTheSessionIsStoredDoesNotFailTheAdd() {
+    void aSessionWhoseListsCannotBeWrittenAgainIsNotKept() {
         Hooked store = new Hooked();
         SessionIndex.Index index = new SessionIndex.Index(store, shared());
         java.util.concurrent.atomic.AtomicBoolean stored = new java.util.concurrent.atomic.AtomicBoolean();
         store.beforeCas = (key, next) -> {
             if (key.startsWith("session/")) {
-                stored.set(true);
+                stored.set(next != null);
                 return true;
             }
             return !stored.get();
         };
-        index.add(new SessionIndex.Tracked("s1", "ada", null, "sid-1", null));
+        GnapError refused = assertThrows(GnapError.class,
+                () -> index.add(new SessionIndex.Tracked("s1", "ada", null, "sid-1", null)));
+        assertTrue(refused.getMessage().contains("try again"), refused.getMessage());
         store.beforeCas = (key, next) -> true;
-        assertNotNull(index.get("s1"));
-        assertEquals(List.of("s1"), index.byPerson("ada"));
-        assertEquals(List.of("s1"), index.byIdpSession("sid-1"));
-        // Re-tracking under another person, with every list write failing after the session write.
-        stored.set(false);
-        store.beforeCas = (key, next) -> {
-            if (key.startsWith("session/")) {
-                stored.set(true);
-                return true;
-            }
-            return !stored.get();
-        };
+        assertNull(index.get("s1"), "the session is not kept");
+        assertTrue(index.byPerson("ada").isEmpty());
+        assertTrue(index.byIdpSession("sid-1").isEmpty());
+        assertTrue(store.inner.keys("session/").isEmpty());
+        index.add(new SessionIndex.Tracked("s1", "ada", null, "sid-1", null));
+        assertEquals(List.of("s1"), index.byPerson("ada"), "a retry tracks it");
+    }
+
+    @Test
+    void anOldNameThatCannotBeRemovedDoesNotFailARetrack() {
+        Hooked store = new Hooked();
+        SessionIndex.Index index = new SessionIndex.Index(store, shared());
+        index.add(new SessionIndex.Tracked("s1", "ada", null, "sid-1", null));
+        String adaList = "person/" + CacheSeal.slot(shared(), SessionIndex.PERSON, "ada");
+        store.beforeCas = (key, next) -> !key.equals(adaList);
         index.add(new SessionIndex.Tracked("s1", "bob", null, "sid-1", null));
         store.beforeCas = (key, next) -> true;
         assertEquals("bob", index.get("s1").person);
         assertEquals(List.of("s1"), index.byPerson("bob"));
+        assertEquals(List.of("s1"), index.byIdpSession("sid-1"));
         assertTrue(index.byPerson("ada").isEmpty(), "the old name is pruned by the lookup");
+    }
+
+    @Test
+    void removeReturnsWhenAListCannotBeUpdated() {
+        Hooked store = new Hooked();
+        SessionIndex.Index index = new SessionIndex.Index(store, shared());
+        index.add(new SessionIndex.Tracked("s1", "ada", null, null, null));
+        store.beforeCas = (key, next) -> key.startsWith("session/");
+        index.remove("s1");
+        store.beforeCas = (key, next) -> true;
+        assertNull(index.get("s1"));
+        assertTrue(index.byPerson("ada").isEmpty());
     }
 
     @Test
