@@ -63,14 +63,12 @@ class JwsVerifierFactoryTest {
 
     @Test
     void anRsaKeyUnderTheMinimumGetsNoVerifier() throws Exception {
-        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
-        generator.initialize(1024);
-        KeyPair pair = generator.generateKeyPair();
-        assertThrows(JOSEException.class, () -> JwsVerifierFactory.INSTANCE.createJWSVerifier(header("RS256"), pair.getPublic()));
-        Signature signer = Signature.getInstance("SHA256withRSA");
-        signer.initSign(pair.getPrivate());
-        signer.update(INPUT);
-        assertFalse(com.iyasec.gnap.Keys.verify(pair.getPublic(), "RS256", INPUT, signer.sign()));
+        // A public key only (no key is generated): a modulus of 1024 bits.
+        java.math.BigInteger n = java.math.BigInteger.ONE.shiftLeft(1023).setBit(0);
+        java.security.PublicKey small = java.security.KeyFactory.getInstance("RSA")
+                .generatePublic(new java.security.spec.RSAPublicKeySpec(n, java.math.BigInteger.valueOf(65537)));
+        assertThrows(JOSEException.class, () -> JwsVerifierFactory.INSTANCE.createJWSVerifier(header("RS256"), small));
+        assertFalse(com.iyasec.gnap.Keys.verify(small, "RS256", INPUT, new byte[128]));
     }
 
     @Test
