@@ -3,6 +3,9 @@
 
 package com.iyasec.gnap;
 
+import com.iyasec.gnap.crypto.JwsVerifierFactory;
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
 import com.nimbusds.jose.jwk.Curve;
 import com.nimbusds.jose.jwk.ECKey;
 import com.nimbusds.jose.jwk.JWK;
@@ -22,15 +25,12 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyFactory;
 import java.security.PrivateKey;
 import java.security.PublicKey;
-import java.security.Signature;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.security.interfaces.ECPublicKey;
 import java.security.interfaces.EdECPublicKey;
 import java.security.interfaces.RSAPublicKey;
-import java.security.spec.MGF1ParameterSpec;
 import java.security.spec.PKCS8EncodedKeySpec;
-import java.security.spec.PSSParameterSpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -97,42 +97,16 @@ public final class Keys {
         }
     }
 
+    /**
+     * Verifies a JWS signature with a JDK public key: RSA and NIST ECDSA through Nimbus
+     * JOSE+JWT, EdDSA on Ed25519 through the JDK ({@link com.iyasec.gnap.crypto.AlgorithmTable}).
+     *
+     * @return whether the signature verifies; anything else is false, and the reason is logged
+     */
     public static boolean verify(PublicKey key, String alg, byte[] data, byte[] signature) {
         try {
-            if ("EdDSA".equals(alg) || "Ed25519".equals(alg)) {
-                Signature verifier = Signature.getInstance("Ed25519");
-                verifier.initVerify(key);
-                verifier.update(data);
-                return verifier.verify(signature);
-            }
-            if (alg.startsWith("ES")) {
-                Signature verifier = Signature.getInstance(hashName(alg) + "withECDSAinP1363Format");
-                verifier.initVerify(key);
-                verifier.update(data);
-                return verifier.verify(signature);
-            }
-            if (alg.startsWith("PS")) {
-                Signature verifier = Signature.getInstance("RSASSA-PSS");
-                int salt = switch (alg) {
-                    case "PS384" -> 48;
-                    case "PS512" -> 64;
-                    default -> 32;
-                };
-                String hash = switch (alg) {
-                    case "PS384" -> "SHA-384";
-                    case "PS512" -> "SHA-512";
-                    default -> "SHA-256";
-                };
-                verifier.setParameter(new PSSParameterSpec(hash, "MGF1", new MGF1ParameterSpec(hash), salt, 1));
-                verifier.initVerify(key);
-                verifier.update(data);
-                return verifier.verify(signature);
-            }
-            if (!alg.startsWith("RS")) return false;
-            Signature verifier = Signature.getInstance(hashName(alg) + "withRSA");
-            verifier.initVerify(key);
-            verifier.update(data);
-            return verifier.verify(signature);
+            JWSHeader header = new JWSHeader(JWSAlgorithm.parse(alg));
+            return JwsVerifierFactory.INSTANCE.createJWSVerifier(header, key).verify(header, data, Base64URL.encode(signature));
         } catch (Exception err) {
             Caught.warn(err);
             return false;
@@ -300,12 +274,6 @@ public final class Keys {
             if (jwk.get(name) != null) out.put(name, jwk.get(name));
         }
         return out;
-    }
-
-    private static String hashName(String alg) {
-        if (alg.endsWith("384")) return "SHA384";
-        if (alg.endsWith("512")) return "SHA512";
-        return "SHA256";
     }
 
     private static byte[] fixed(java.math.BigInteger value, int size) {
