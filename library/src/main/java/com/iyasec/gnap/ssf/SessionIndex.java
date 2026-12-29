@@ -185,7 +185,9 @@ public final class SessionIndex {
                 written = store.compareAndSet("session/" + slot, before, value);
             }
             if (!written) {
-                rollBack(added, kept.localId);
+                // Names go only when no session stands in the slot: one another
+                // writer stored there (the same local session) needs them.
+                if (slotHolds(slot, null)) rollBack(added, kept.localId);
                 throw new GnapError("cache", "the session could not be tracked now (too many concurrent writers); try again");
             }
             // Each list is written again (a fresh revision) now that the
@@ -203,8 +205,18 @@ public final class SessionIndex {
                     // another writer replaced it meanwhile), the names this add
                     // put in are taken out, and the caller may retry.
                     Caught.warn(err);
-                    store.compareAndSet("session/" + slot, value, null);
-                    rollBack(added, kept.localId);
+                    boolean deleted = false;
+                    try {
+                        deleted = store.compareAndSet("session/" + slot, value, null);
+                    } catch (RuntimeException failed) {
+                        Caught.warn(failed);
+                    }
+                    // The names go only with this add's own session: deleted,
+                    // gone, or still the value it wrote (which the caller
+                    // removes when it ends the session, as a throw tells it
+                    // to). If another writer's session stands in the slot
+                    // now, that session needs them, and they stay.
+                    if (deleted || slotHolds(slot, null) || slotHolds(slot, value)) rollBack(added, kept.localId);
                     throw new GnapError("cache", "the session could not be tracked now; try again", err);
                 }
             }
@@ -216,6 +228,19 @@ public final class SessionIndex {
                 // A list this process cannot open or update keeps the old name,
                 // and a lookup prunes it.
                 Caught.warn(err);
+            }
+        }
+
+        /**
+         * Whether the session slot holds {@code value} now ({@code null}:
+         * is empty); a read that fails counts as not.
+         */
+        private boolean slotHolds(String slot, String value) {
+            try {
+                return java.util.Objects.equals(store.get("session/" + slot), value);
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+                return false;
             }
         }
 

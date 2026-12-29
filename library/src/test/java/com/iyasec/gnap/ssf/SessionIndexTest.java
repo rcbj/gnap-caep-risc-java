@@ -124,6 +124,7 @@ class SessionIndexTest {
         GnapError refused = assertThrows(GnapError.class,
                 () -> second.add(new SessionIndex.Tracked("s2", "zed", null, "sid-1", null)));
         assertTrue(refused.getMessage().contains("try again"), refused.getMessage());
+        assertEquals("cache", refused.code);
         assertEquals(held, store.size(), "no session and no list entry was left behind");
         assertNull(first.get("s2"));
         assertTrue(first.byPerson("zed").isEmpty());
@@ -239,6 +240,7 @@ class SessionIndexTest {
         GnapError refused = assertThrows(GnapError.class,
                 () -> index.add(new SessionIndex.Tracked("s1", "ada", "ada@example.com", "sid-1", null)));
         assertTrue(refused.getMessage().contains("try again"), refused.getMessage());
+        assertEquals("cache", refused.code);
         assertEquals(0, store.inner.size(), "the person and email names were taken back out, and no session was stored");
     }
 
@@ -263,6 +265,7 @@ class SessionIndexTest {
         GnapError refused = assertThrows(GnapError.class,
                 () -> index.add(new SessionIndex.Tracked("s1", "ada", null, "sid-1", null)));
         assertTrue(refused.getMessage().contains("try again"), refused.getMessage());
+        assertEquals("cache", refused.code);
         store.beforeCas = (key, next) -> true;
         assertNull(index.get("s1"), "the session is not kept");
         assertTrue(index.byPerson("ada").isEmpty());
@@ -270,6 +273,79 @@ class SessionIndexTest {
         assertTrue(store.inner.keys("session/").isEmpty());
         index.add(new SessionIndex.Tracked("s1", "ada", null, "sid-1", null));
         assertEquals(List.of("s1"), index.byPerson("ada"), "a retry tracks it");
+    }
+
+    /**
+     * A failed add takes out only names that belong to its own session. When
+     * another writer's session of the same local id stands in the slot by the
+     * time the add gives up, the names stay for that session.
+     */
+    @Test
+    void aFailedAddLeavesTheNamesWhenAnotherSessionStandsInTheSlot() {
+        Hooked store = new Hooked();
+        SessionIndex.Index index = new SessionIndex.Index(store, shared());
+        index.add(new SessionIndex.Tracked("s1", "ada", null, null, null));
+        String sessionKey = store.inner.keys("session/").get(0);
+        String theirs = store.inner.get(sessionKey);
+        String emailList = "email/" + CacheSeal.slot(shared(), SessionIndex.EMAIL, "ada@example.com");
+        java.util.concurrent.atomic.AtomicBoolean stored = new java.util.concurrent.atomic.AtomicBoolean();
+        store.beforeCas = (key, next) -> {
+            if (key.startsWith("session/")) {
+                stored.set(next != null);
+                return true;
+            }
+            if (!stored.get()) return true;
+            // Another writer stores its own session of s1, then this list write fails.
+            store.inner.put(sessionKey, theirs);
+            return false;
+        };
+        GnapError refused = assertThrows(GnapError.class,
+                () -> index.add(new SessionIndex.Tracked("s1", "ada", "ada@example.com", null, null)));
+        assertEquals("cache", refused.code);
+        store.beforeCas = (key, next) -> true;
+        assertEquals(theirs, store.inner.get(sessionKey), "the other writer's session stands");
+        assertNotNull(store.inner.get(emailList), "the name this add listed is left");
+        assertEquals(List.of("s1"), index.byPerson("ada"));
+    }
+
+    /**
+     * When the delete of a session whose lists could not be written again
+     * throws, the slot still holds this add's own value: its names are taken
+     * out with it, and the add fails so the caller ends the session.
+     */
+    @Test
+    void aFailedAddWhoseDeleteThrowsStillTakesItsOwnNamesOut() {
+        Hooked store = new Hooked();
+        SessionIndex.Index index = new SessionIndex.Index(store, shared());
+        String emailList = "email/" + CacheSeal.slot(shared(), SessionIndex.EMAIL, "ada@example.com");
+        java.util.concurrent.atomic.AtomicBoolean stored = new java.util.concurrent.atomic.AtomicBoolean();
+        store.beforeCas = (key, next) -> {
+            if (key.startsWith("session/")) {
+                if (next == null) throw new IllegalStateException("the session store is down");
+                stored.set(true);
+                return true;
+            }
+            return !stored.get() || key.equals(emailList) && next == null;
+        };
+        GnapError refused = assertThrows(GnapError.class,
+                () -> index.add(new SessionIndex.Tracked("s1", "ada", "ada@example.com", null, null)));
+        assertEquals("cache", refused.code);
+        store.beforeCas = (key, next) -> true;
+        assertNull(store.inner.get(emailList), "this add's own name is taken out");
+        index.remove("s1");
+        assertNull(index.get("s1"));
+        assertTrue(store.inner.keys("session/").isEmpty(), "ending the session removes it");
+    }
+
+    @Test
+    void aSessionSlotTooContendedToWriteLeavesNothing() {
+        Hooked store = new Hooked();
+        store.beforeCas = (key, next) -> !key.startsWith("session/");
+        SessionIndex.Index index = new SessionIndex.Index(store, shared());
+        GnapError refused = assertThrows(GnapError.class,
+                () -> index.add(new SessionIndex.Tracked("s1", "ada", "ada@example.com", "sid-1", null)));
+        assertEquals("cache", refused.code);
+        assertEquals(0, store.inner.size(), "with no session in the slot its names are taken out");
     }
 
     @Test
@@ -292,7 +368,10 @@ class SessionIndexTest {
         Hooked store = new Hooked();
         SessionIndex.Index index = new SessionIndex.Index(store, shared());
         index.add(new SessionIndex.Tracked("s1", "ada", null, null, null));
-        store.beforeCas = (key, next) -> key.startsWith("session/");
+        store.beforeCas = (key, next) -> {
+            if (key.startsWith("session/")) return true;
+            throw new IllegalStateException("the list store is down");
+        };
         index.remove("s1");
         store.beforeCas = (key, next) -> true;
         assertNull(index.get("s1"));
