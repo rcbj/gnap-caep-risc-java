@@ -52,6 +52,8 @@ public final class Jws {
             throw new GnapError("signature", "the token is signed with " + (alg.isEmpty() ? "(no alg)" : alg) + ", which this client does not verify (" + String.join(", ", ALGS) + ")");
         }
         if (header.containsKey("crit")) throw new GnapError("signature", "the token's header has a crit member this client does not understand");
+        // RFC 7797's unencoded payload is not used for Security Event Tokens or ID tokens.
+        if (header.containsKey("b64")) throw new GnapError("signature", "the token's header has a b64 member, which this client does not accept");
         String kid = header.get("kid") instanceof String text ? text : null;
         List<Map<String, Object>> candidates = new java.util.ArrayList<>();
         for (Map<String, Object> key : keys) {

@@ -129,7 +129,7 @@ public final class IyaJoseProvider implements JoseProvider {
     @Override
     public JWSVerifier verifier(JWSAlgorithm alg, PublicKey key) throws JOSEException {
         if (!SUPPORTED.contains(alg)) throw new JOSEException(alg + " is not an algorithm of this provider");
-        return new Verifier(key);
+        return new Verifier(alg, key);
     }
 
     @Override
@@ -140,18 +140,22 @@ public final class IyaJoseProvider implements JoseProvider {
 
     /** A Nimbus verifier over {@link #verify} (a {@link JwkPublicKey}) or {@link #verifyJdk} (a JDK key). */
     private static final class Verifier implements JWSVerifier {
+        private final JWSAlgorithm alg;
         private final PublicKey key;
         private final JCAContext context = new JCAContext();
         private final CriticalHeaderParamsDeferral crit = new CriticalHeaderParamsDeferral();
 
-        Verifier(PublicKey key) {
+        Verifier(JWSAlgorithm alg, PublicKey key) {
+            this.alg = alg;
             this.key = key;
         }
 
         @Override
         public boolean verify(JWSHeader header, byte[] signingInput, Base64URL signature) {
             if (!crit.headerPasses(header)) return false;
-            String alg = header.getAlgorithm().getName();
+            // Pinned: the verifier verifies the one algorithm it was made for.
+            if (!alg.equals(header.getAlgorithm())) return false;
+            String alg = this.alg.getName();
             byte[] sig = signature.decode();
             if (key instanceof JwkPublicKey jwk) return IyaJoseProvider.verify(jwk.jwk(), alg, signingInput, sig);
             return verifyJdk(key, alg, signingInput, sig);
@@ -159,7 +163,7 @@ public final class IyaJoseProvider implements JoseProvider {
 
         @Override
         public Set<JWSAlgorithm> supportedJWSAlgorithms() {
-            return SUPPORTED;
+            return Set.of(alg);
         }
 
         @Override
@@ -211,6 +215,7 @@ public final class IyaJoseProvider implements JoseProvider {
                     if (!"ES256K".equals(alg)) return false;
                     return ecdsaRaw("secp256k1", b64u(jwk.get("x")), b64u(jwk.get("y")), "SHA-256", input, signature);
                 case "OKP":
+                    if (!"EdDSA".equals(alg) && !("Ed25519".equals(alg) && "Ed25519".equals(text(jwk.get("crv"))))) return false;
                     return eddsa(text(jwk.get("crv")), b64u(jwk.get("x")), input, signature);
                 case "AKP": {
                     byte[] pub = b64u(jwk.get("pub"));

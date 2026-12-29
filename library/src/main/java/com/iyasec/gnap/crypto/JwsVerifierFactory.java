@@ -41,7 +41,65 @@ public final class JwsVerifierFactory implements com.nimbusds.jose.proc.JWSVerif
         String alg = header.getAlgorithm().getName();
         if (AlgorithmTable.row(alg) == null) throw new JOSEException(alg + " is not an algorithm this library verifies");
         if (!(key instanceof PublicKey publicKey)) throw new JOSEException("a JWS is verified with a public key");
-        return AlgorithmTable.implementation(alg).verifier(header.getAlgorithm(), publicKey);
+        fits(alg, publicKey);
+        return new Pinned(header.getAlgorithm(), AlgorithmTable.implementation(alg).verifier(header.getAlgorithm(), publicKey));
+    }
+
+    /** A verifier that verifies only the algorithm it was made for (Nimbus's verify any of a family). */
+    private static final class Pinned implements JWSVerifier {
+        private final JWSAlgorithm alg;
+        private final JWSVerifier inner;
+
+        Pinned(JWSAlgorithm alg, JWSVerifier inner) {
+            this.alg = alg;
+            this.inner = inner;
+        }
+
+        @Override
+        public boolean verify(JWSHeader header, byte[] signingInput, com.nimbusds.jose.util.Base64URL signature) throws JOSEException {
+            return alg.equals(header.getAlgorithm()) && inner.verify(header, signingInput, signature);
+        }
+
+        @Override
+        public Set<JWSAlgorithm> supportedJWSAlgorithms() {
+            return Set.of(alg);
+        }
+
+        @Override
+        public JCAContext getJCAContext() {
+            return inner.getJCAContext();
+        }
+    }
+
+    // The library's key policy, here as well as in JwsAlgorithms, so that a caller of this
+    // factory gets no verifier for a key the algorithm may not use: a JWK must fit the
+    // algorithm (JwsAlgorithms.keyFits), an RSA key needs JwsAlgorithms.MIN_RSA_BITS, an EC key
+    // must be on the algorithm's curve (Nimbus's ECDSAVerifier checks that), and an EdDSA key
+    // verifies EdDSA and Ed25519 only.
+    private static void fits(String alg, PublicKey key) throws JOSEException {
+        if (key instanceof JwkPublicKey jwk) {
+            if (!com.iyasec.gnap.JwsAlgorithms.keyFits(jwk.jwk(), alg)) {
+                throw new JOSEException("the " + jwk.getAlgorithm() + " key does not fit " + alg);
+            }
+            return;
+        }
+        if (key instanceof java.security.interfaces.RSAPublicKey rsa) {
+            if (!"RSA".equals(com.iyasec.gnap.JwsAlgorithms.keyType(alg))) throw new JOSEException("an RSA key does not fit " + alg);
+            if (rsa.getModulus().bitLength() < com.iyasec.gnap.JwsAlgorithms.MIN_RSA_BITS) {
+                throw new JOSEException("the RSA key is " + rsa.getModulus().bitLength() + " bits; at least "
+                        + com.iyasec.gnap.JwsAlgorithms.MIN_RSA_BITS + " are required");
+            }
+            return;
+        }
+        if (key instanceof java.security.interfaces.ECPublicKey) {
+            if (!"EC".equals(com.iyasec.gnap.JwsAlgorithms.keyType(alg))) throw new JOSEException("an EC key does not fit " + alg);
+            return;
+        }
+        if (key instanceof java.security.interfaces.EdECPublicKey) {
+            if (!"EdDSA".equals(alg) && !"Ed25519".equals(alg)) throw new JOSEException("an EdDSA key does not fit " + alg);
+            return;
+        }
+        throw new JOSEException("a " + key.getAlgorithm() + " key is not one this library verifies with");
     }
 
     @Override
