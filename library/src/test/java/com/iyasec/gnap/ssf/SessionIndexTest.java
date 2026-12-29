@@ -6,6 +6,7 @@ package com.iyasec.gnap.ssf;
 import com.iyasec.gnap.CacheKeyProvider;
 import com.iyasec.gnap.CacheLifetimes;
 import com.iyasec.gnap.CacheSeal;
+import com.iyasec.gnap.GnapError;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -25,6 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** The session index over a store: sealed, hashed, lifetimes at read, and two indexes over one store. */
@@ -100,6 +102,44 @@ class SessionIndexTest {
         SessionIndex.Index other = new SessionIndex.Index(store, CacheKeyProvider.random());
         index.add(new SessionIndex.Tracked("s1", "ada", null, null, null));
         assertNull(other.get("s1"), "another key");
+    }
+
+    @Test
+    void aProcessWithoutTheNewKeyKeepsTheEntriesItCannotOpen() {
+        SessionStore.Memory store = new SessionStore.Memory();
+        CacheKeyProvider rotated = CacheKeyProvider.of(Map.of("k1", key(1), "k2", key(3)), "k2", key(2));
+        CacheKeyProvider behind = CacheKeyProvider.of(Map.of("k1", key(1)), "k1", key(2));
+        SessionIndex.Index first = new SessionIndex.Index(store, rotated);
+        SessionIndex.Index second = new SessionIndex.Index(store, behind);
+        first.add(new SessionIndex.Tracked("s1", "ada", "ada@example.com", "sid-1", null));
+        int held = store.size();
+        assertNull(second.get("s1"), "not available to the process without k2");
+        assertTrue(second.byPerson("ada").isEmpty());
+        second.touch("s1");
+        assertEquals(held, store.size(), "and nothing was deleted");
+        assertNotNull(first.get("s1"), "the first process still reads it");
+        assertEquals(List.of("s1"), first.byPerson("ada"));
+        assertThrows(GnapError.class, () -> second.add(new SessionIndex.Tracked("s2", "ada", null, null, null)),
+                "a list sealed under a key it lacks is never rewritten");
+        assertEquals(List.of("s1"), first.byPerson("ada"));
+    }
+
+    @Test
+    void aProviderThatThrowsDeletesNothing() {
+        SessionStore.Memory store = new SessionStore.Memory();
+        SessionIndex.Index good = new SessionIndex.Index(store, shared());
+        good.add(new SessionIndex.Tracked("s1", "ada", null, null, null));
+        CacheKeyProvider failing = new CacheKeyProvider() {
+            @Override public CacheKey current() { return shared().current(); }
+            @Override public javax.crypto.SecretKey byId(String kid) { throw new IllegalStateException("the KMS did not answer"); }
+            @Override public javax.crypto.SecretKey indexKey() { return shared().indexKey(); }
+        };
+        SessionIndex.Index down = new SessionIndex.Index(store, failing);
+        int held = store.size();
+        assertThrows(IllegalStateException.class, () -> down.get("s1"));
+        assertThrows(IllegalStateException.class, () -> down.byPerson("ada"));
+        assertEquals(held, store.size());
+        assertNotNull(good.get("s1"));
     }
 
     @Test

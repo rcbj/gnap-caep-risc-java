@@ -34,7 +34,7 @@ Nothing below needs configuration, a service, or a dependency the library did no
 | `tokenCache.idleTimeoutSec` | `86400` (24 h) | The idle timeout, in seconds; `0` turns it off. Read into `Config.Resolved.tokenCache`. Grants in progress do not use it (they live minutes); pass `config().tokenCache` to a `SessionIndex.Index` to use it there (below). |
 | `tokenCache.absoluteLifetimeSec` | `2592000` (30 days) | The absolute lifetime, in seconds; `0` turns it off. It caps `transactionTtlSec` for grants in progress. |
 | `SessionIndex.Index(store, keys)` | off | Opt-in. Your own `SessionStore` (Redis, SQL, …) for the receiver's index, passed to `SignalsReceiver.useSessionIndex` before `start`. Several processes over one store end a session wherever it was tracked. |
-| `CacheKeyProvider.of(keys, currentKid, indexKey)` | off | Opt-in. The keys for that store, the same in every process: 32-byte AES keys by kid, the kid to seal with, and a 32-byte index key. Rotate by adding a key and making it current: entries are read by the kid in their envelope, so older ones stay readable until they expire. Keep the index key, or every entry is lost. A KMS is your own `CacheKeyProvider` implementation; the library has no KMS dependency. |
+| `CacheKeyProvider.of(keys, currentKid, indexKey)` | off | Opt-in. The keys for that store, the same in every process: 32-byte AES keys by kid, the kid to seal with, and a 32-byte index key. Rotate in two steps: first give every process the new key, then make it current. Entries are read by the kid in their envelope, so older ones stay readable until they expire. A process that does not yet hold the kid an entry names keeps the entry and treats it as not available here (it never deletes it), and it refuses to rewrite a session list sealed under that kid rather than lose the sessions the list names. Keep the index key, or every entry is lost. A KMS is your own `CacheKeyProvider` implementation; the library has no KMS dependency. |
 
 ```java
 SessionStore shared = new MyRedisSessionStore(redis);   // implements SessionStore
@@ -44,13 +44,13 @@ gnap.attach(receiver);
 receiver.start();
 ```
 
-**An application store with no key provider** keeps working: its values are plain JSON as before (the slots are still SHA-256 hashes), and the index logs one warning that names `SessionIndex.Index(store, CacheKeyProvider.of(...))`. **With a key provider**, a value that does not open (a legacy plaintext entry, a key the provider no longer has, a changed byte) is no session: it is deleted, and the person signs in again. It is never an error your code has to handle.
+**An application store with no key provider** keeps working: its values are plain JSON as before (the slots are still SHA-256 hashes), and the index logs one warning that names `SessionIndex.Index(store, CacheKeyProvider.of(...))`. **With a key provider**, a value that fails authentication under a key the provider holds, or is not an envelope at all (a legacy plaintext entry, a changed byte, a malformed value), is no session: it is deleted, and the person signs in again. It is never an error your code has to handle. A value sealed under a kid the provider does not have is kept and reported as absent, and an exception your provider throws from `byId` (a KMS that cannot be reached) propagates without anything being deleted. `CacheSeal.read` returns the three cases (`OPENED`, `MISSING_KEY`, `INVALID`).
 
 **The index's idle timeout is off by default.** An index entry is read only when a Shared Signals event arrives, so timing it out while your session lives on would only stop a revocation from reaching that session. If you turn it on (`new SessionIndex.Index(store, keys, config().tokenCache)`), call `receiver.touch(localId)` on each request; it writes `lastUsedAt` back at most once a minute, by compare-and-set.
 
 ### Your store's compare-and-set
 
-`SessionStore.compareAndSet(key, expected, next)` replaces a value only if it still equals the one read (`next == null` removes it). The interface's default reads, compares and writes under the store object's monitor, which is atomic in one process only. A store several processes share should implement it with its own conditional write: a Redis `WATCH`/`MULTI` or a script, or SQL `UPDATE … WHERE value = ?`. `keys(prefix)` lists keys for `start`'s Add Subject of sessions tracked before it; its default lists none, which is right for a shared store.
+`SessionStore.compareAndSet(key, expected, next)` replaces a value only if it still equals the one read (`next == null` removes it). The interface's default reads, compares and writes under the store object's monitor, which is atomic in one process only. A store several processes share should implement it with its own conditional write: a Redis `WATCH`/`MULTI` or a script, or SQL `UPDATE … WHERE value = ?`. `SessionIndex.Index.snapshot()` needs `keys(prefix)`: `start` uses the snapshot to send Add Subject for sessions tracked before it. The default `keys` lists none, so with a store that keeps it the snapshot is empty and only sessions tracked after `start` are added; that is right for a shared store, whose sessions were added by the process that tracked them.
 
 ## Revocation on Shared Signals
 
@@ -62,15 +62,15 @@ When the application has configured and started a `SignalsReceiver`, the events 
 | RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | Every session of the person |
 | CAEP `credential-change`, `token-claims-change`, RISC `identifier-changed` | None. Opt in with `receiver.endOn(Events.CACHE_REVOKING)` (or your own list) before `start` |
 
-`identifier-changed` is in the events a new stream requests. All eight events (`Events.CACHE_REVOKING`) remove the client's cached state for the subject: `gnap.attach(receiver)` has each of them forget the grants in progress that asked for that person (`requestGrant(…, expectedSub, …)`), so an approval that comes back after the event is refused. `forgetPendingOf(subject)` does the same by hand. A session index entry is removed only when its session ends, because without the entry a later revocation could not reach that session. Other events are delivered to your handlers and change nothing.
+The events a new stream requests are unchanged; `identifier-changed` is requested when `endOn` names it, and handled whenever it is delivered. All eight events (`Events.CACHE_REVOKING`) remove the client's cached state for the subject: `gnap.attach(receiver)` has each of them forget the grants in progress that asked for that person (`requestGrant(…, expectedSub, …)`), or, for an event that names an email address, whose `user` named it as an `email` subject identifier, so an approval that comes back after the event is refused. `forgetPendingOf(subject)` and `forgetPendingOfEmail(address)` do the same by hand. A session index entry is removed only when its session ends, because without the entry a later revocation could not reach that session. Other events are delivered to your handlers and change nothing.
 
 ## Upgrading
 
-The slots changed: entries are no longer keyed by the identifier. A session index kept in a store that outlives the process, which earlier versions did not offer, starts empty; with the built-in memory store nothing is kept across a restart anyway. `GnapClient.Pending.context` is read from the `Pending` object `requestGrant` returned, so keep a reference to it while the grant is in progress if you set `context`.
+The slots changed: entries are no longer keyed by the identifier. A session index kept in a store that outlives the process, which earlier versions did not offer, starts empty; with the built-in memory store nothing is kept across a restart anyway. `GnapClient.Pending.context` behaves as before: the client keeps the `Pending` it returned until the grant finishes, and reads `context` from it. It reads nothing else from that object; the finish uses the sealed copy.
 
 ## What Java cannot wipe
 
-A `String` cannot be overwritten. Tokens arrive as `String` (the JSON parser's), the public `Grant` and `Pending` fields are `String`, and the decrypted JSON of an entry is a `String` while it is parsed. Those copies stay in the heap until it is collected. The library wipes the `byte[]` copies it owns.
+A `String` cannot be overwritten. Tokens arrive as `String` (the JSON parser's), the public `Grant` and `Pending` fields are `String` (and the `Pending` `requestGrant` returned stays reachable until its grant finishes, for its `context`), and the decrypted JSON of an entry is a `String` while it is parsed. Those copies stay in the heap until it is collected. The library wipes the `byte[]` copies it owns.
 
 ## Process hardening (operator's opt-in)
 

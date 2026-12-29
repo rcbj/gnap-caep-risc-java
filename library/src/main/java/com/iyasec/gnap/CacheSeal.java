@@ -91,10 +91,90 @@ public final class CacheSeal {
         }
     }
 
+    /** What {@link #read} found in a slot. */
+    public enum Status {
+        /** It opened; {@link Opened#plaintext} holds the entry. */
+        OPENED,
+        /**
+         * An envelope for a key this provider does not hold (another
+         * process's newer key in a rolling rotation, say): not available
+         * here, and NOT to be deleted.
+         */
+        MISSING_KEY,
+        /**
+         * Not an envelope that opens under a key this provider holds: a
+         * changed byte, another slot, a malformed or legacy plaintext entry.
+         * The caller deletes it.
+         */
+        INVALID
+    }
+
     /**
-     * Opens an envelope. Anything that is not an envelope this provider can
-     * open in this slot (a legacy plaintext entry, another kid, a changed
-     * byte, another slot) is null, never an exception.
+     * The outcome of {@link #read}. {@link #toString()} never prints the
+     * plaintext, which the caller wipes.
+     */
+    public record Opened(Status status, byte[] plaintext) {
+        @Override
+        public String toString() {
+            return "Opened[" + status + "]";
+        }
+    }
+
+    private static final Opened MISSING = new Opened(Status.MISSING_KEY, null);
+    private static final Opened INVALID = new Opened(Status.INVALID, null);
+
+    /**
+     * Opens an envelope, and says why when it does not. A provider that
+     * throws from {@link CacheKeyProvider#byId} (a KMS that cannot be
+     * reached) throws here too, so the caller deletes nothing.
+     *
+     * @param provider the key provider
+     * @param namespace the store's namespace
+     * @param slot the slot the envelope was read from
+     * @param envelope the envelope's JSON
+     * @return the outcome
+     */
+    public static Opened read(CacheKeyProvider provider, String namespace, String slot, String envelope) {
+        if (provider == null || envelope == null || !envelope.startsWith("{")) return INVALID;
+        String kid;
+        byte[] iv;
+        byte[] ct;
+        try {
+            Map<String, Object> parsed = Json.map(Json.parse(envelope));
+            if (parsed == null || !(parsed.get("v") instanceof Number version) || version.doubleValue() != 1) return INVALID;
+            if (!(parsed.get("kid") instanceof String k) || !(parsed.get("nonce") instanceof String nonce)
+                    || !(parsed.get("ct") instanceof String text)) {
+                return INVALID;
+            }
+            kid = k;
+            iv = Json.b64urlDecode(nonce);
+            ct = Json.b64urlDecode(text);
+        } catch (RuntimeException err) {
+            // Malformed: the caller deletes it. Only the exception's class and
+            // message are recorded, never the entry.
+            Caught.warn(err);
+            return INVALID;
+        }
+        if (iv.length != NONCE_BYTES) return INVALID;
+        // Outside the try: a provider failure propagates, and nothing is deleted.
+        SecretKey key = provider.byId(kid);
+        if (key == null) return MISSING;
+        try {
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(TAG_BITS, iv));
+            cipher.updateAAD(aad(namespace, slot, kid));
+            return new Opened(Status.OPENED, cipher.doFinal(ct));
+        } catch (GeneralSecurityException | RuntimeException err) {
+            // The tag failed under a key this provider holds: deleted by the caller.
+            Caught.warn(err);
+            return INVALID;
+        }
+    }
+
+    /**
+     * {@link #read}'s plaintext, or null when it did not open for any reason.
+     * A caller that deletes what does not open uses {@link #read} instead,
+     * so that an entry under a key it lacks is kept.
      *
      * @param provider the key provider
      * @param namespace the store's namespace
@@ -103,29 +183,7 @@ public final class CacheSeal {
      * @return the plaintext, which the caller wipes, or null
      */
     public static byte[] open(CacheKeyProvider provider, String namespace, String slot, String envelope) {
-        if (provider == null || envelope == null || !envelope.startsWith("{")) return null;
-        try {
-            Map<String, Object> parsed = Json.map(Json.parse(envelope));
-            if (parsed == null || !(parsed.get("v") instanceof Number version) || version.doubleValue() != 1) return null;
-            if (!(parsed.get("kid") instanceof String kid) || !(parsed.get("nonce") instanceof String nonce)
-                    || !(parsed.get("ct") instanceof String ct)) {
-                return null;
-            }
-            SecretKey key = provider.byId(kid);
-            if (key == null) return null;
-            byte[] iv = Json.b64urlDecode(nonce);
-            if (iv.length != NONCE_BYTES) return null;
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(TAG_BITS, iv));
-            cipher.updateAAD(aad(namespace, slot, kid));
-            return cipher.doFinal(Json.b64urlDecode(ct));
-        } catch (GeneralSecurityException | RuntimeException err) {
-            // Not an envelope that opens here: the caller treats it as no
-            // entry and deletes it. Only the exception's class and message
-            // are recorded, never the entry.
-            Caught.warn(err);
-            return null;
-        }
+        return read(provider, namespace, slot, envelope).plaintext();
     }
 
     static byte[] aad(String namespace, String slot, String kid) {

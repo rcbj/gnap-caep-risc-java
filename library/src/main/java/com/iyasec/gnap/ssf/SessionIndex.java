@@ -7,6 +7,7 @@ import com.iyasec.gnap.CacheKeyProvider;
 import com.iyasec.gnap.CacheLifetimes;
 import com.iyasec.gnap.CacheSeal;
 import com.iyasec.gnap.Caught;
+import com.iyasec.gnap.GnapError;
 import com.iyasec.gnap.Json;
 import com.iyasec.gnap.Subject;
 
@@ -130,7 +131,12 @@ public final class SessionIndex {
             return found == null ? null : found.tracked;
         }
 
-        /** Every session the store can list ({@link SessionStore#keys}); a shared store may list none. */
+        /**
+         * Every session the store can list. This needs {@link SessionStore#keys}:
+         * a store that keeps its default (which lists nothing) gives an empty
+         * snapshot, and {@link SignalsReceiver#start} then sends Add Subject
+         * only for sessions tracked after it.
+         */
         public List<Tracked> snapshot() {
             List<Tracked> out = new ArrayList<>();
             for (String key : store.keys("session/")) {
@@ -154,7 +160,7 @@ public final class SessionIndex {
                 written = store.compareAndSet("session/" + slot, before, value);
             }
             if (!written) throw new IllegalStateException("the session index could not add a session; too many concurrent writers");
-            Entry replaced = before == null ? null : decodeEntry(slot, before);
+            Entry replaced = before == null ? null : decodeEntry(slot, before).entry;
             if (replaced != null) unlist(replaced.tracked, kept);
             list(PERSON, kept.person, kept.localId);
             list(EMAIL, kept.email, kept.localId);
@@ -167,7 +173,7 @@ public final class SessionIndex {
                 String before = store.get("session/" + slot);
                 if (before == null) return;
                 if (!store.compareAndSet("session/" + slot, before, null)) continue;
-                Entry gone = decodeEntry(slot, before);
+                Entry gone = decodeEntry(slot, before).entry;
                 if (gone != null) unlist(gone.tracked, null);
                 return;
             }
@@ -183,7 +189,10 @@ public final class SessionIndex {
             String slot = slot(SESSION, localId);
             String raw = store.get("session/" + slot);
             if (raw == null) return;
-            Entry found = decodeEntry(slot, raw);
+            Read read = decodeEntry(slot, raw);
+            // Sealed under a key this process lacks: another process's, kept.
+            if (read.status == CacheSeal.Status.MISSING_KEY) return;
+            Entry found = read.entry;
             long now = clock.getAsLong();
             if (found == null || expired(found, now)) {
                 if (store.compareAndSet("session/" + slot, raw, null) && found != null) unlist(found.tracked, null);
@@ -209,7 +218,7 @@ public final class SessionIndex {
 
         private List<String> find(String namespace, String value, Predicate<Tracked> match) {
             String slot = slot(namespace, value);
-            List<String> listed = decodeList(namespace, slot, store.get(kind(namespace) + slot));
+            List<String> listed = decodeList(namespace, slot, store.get(kind(namespace) + slot)).ids;
             List<String> out = new ArrayList<>();
             List<String> stale = new ArrayList<>();
             for (String localId : listed) {
@@ -229,7 +238,10 @@ public final class SessionIndex {
         private Entry readSlot(String slot) {
             String raw = store.get("session/" + slot);
             if (raw == null) return null;
-            Entry found = decodeEntry(slot, raw);
+            Read read = decodeEntry(slot, raw);
+            // Sealed under a key this process lacks: not available here, and kept.
+            if (read.status == CacheSeal.Status.MISSING_KEY) return null;
+            Entry found = read.entry;
             if (found == null || expired(found, clock.getAsLong())) {
                 if (store.compareAndSet("session/" + slot, raw, null) && found != null) unlist(found.tracked, null);
                 return null;
@@ -266,7 +278,14 @@ public final class SessionIndex {
             String key = kind(namespace) + slot;
             for (int round = 0; round < CAS_ROUNDS; round++) {
                 String raw = store.get(key);
-                LinkedHashSet<String> ids = new LinkedHashSet<>(decodeList(namespace, slot, raw));
+                ListRead read = decodeList(namespace, slot, raw);
+                if (read.status == CacheSeal.Status.MISSING_KEY) {
+                    // Rewriting it would drop the sessions it names. In a rolling
+                    // rotation, give every process the new key before any
+                    // process makes it current (docs/token-cache.md).
+                    throw new GnapError("cache", "the session index holds an entry sealed under a key this process does not have");
+                }
+                LinkedHashSet<String> ids = new LinkedHashSet<>(read.ids);
                 LinkedHashSet<String> before = new LinkedHashSet<>(ids);
                 change.accept(ids);
                 if (raw == null && ids.isEmpty()) return;
@@ -300,50 +319,53 @@ public final class SessionIndex {
             }
         }
 
-        /** The JSON inside a value, or null when it does not open here. */
-        private String decode(String namespace, String slot, String raw) {
-            if (raw == null) return null;
-            if (keys == null) return raw;
-            byte[] plain = CacheSeal.open(keys, namespace, slot, raw);
-            if (plain == null) return null;
+        /** The JSON inside a value, and whether it opened, lacked a key, or is invalid. */
+        private Decoded decode(String namespace, String slot, String raw) {
+            if (raw == null) return new Decoded(CacheSeal.Status.INVALID, null);
+            if (keys == null) return new Decoded(CacheSeal.Status.OPENED, raw);
+            CacheSeal.Opened opened = CacheSeal.read(keys, namespace, slot, raw);
+            if (opened.status() != CacheSeal.Status.OPENED) return new Decoded(opened.status(), null);
+            byte[] plain = opened.plaintext();
             try {
-                return new String(plain, StandardCharsets.UTF_8);
+                return new Decoded(CacheSeal.Status.OPENED, new String(plain, StandardCharsets.UTF_8));
             } finally {
                 Arrays.fill(plain, (byte) 0);
             }
         }
 
-        private Entry decodeEntry(String slot, String raw) {
-            String json = decode(SESSION, slot, raw);
-            if (json == null) return null;
+        private Read decodeEntry(String slot, String raw) {
+            Decoded decoded = decode(SESSION, slot, raw);
+            if (decoded.status != CacheSeal.Status.OPENED) return new Read(decoded.status, null);
             try {
-                Map<String, Object> doc = Json.map(Json.parse(json));
-                if (doc == null || !(doc.get("localId") instanceof String localId)) return null;
+                Map<String, Object> doc = Json.map(Json.parse(decoded.json));
+                if (doc == null || !(doc.get("localId") instanceof String localId)) return new Read(CacheSeal.Status.INVALID, null);
                 Tracked tracked = new Tracked(localId, text(doc.get("person")), text(doc.get("email")), text(doc.get("idpSession")),
                         doc.get("expiresAt") instanceof Number number ? number.longValue() : null);
                 long created = doc.get("createdAt") instanceof Number number ? number.longValue() : 0L;
                 long used = doc.get("lastUsedAt") instanceof Number number ? number.longValue() : created;
-                return new Entry(tracked, created, used);
+                return new Read(CacheSeal.Status.OPENED, new Entry(tracked, created, used));
             } catch (RuntimeException err) {
                 // Not an entry of this index: treated as absent and deleted.
                 Caught.warn(err);
-                return null;
+                return new Read(CacheSeal.Status.INVALID, null);
             }
         }
 
-        private List<String> decodeList(String namespace, String slot, String raw) {
-            // A value that does not open (a legacy entry, another key) is an
-            // empty list, and the next edit replaces it.
-            String json = decode(namespace, slot, raw);
-            if (json == null) return List.of();
+        private ListRead decodeList(String namespace, String slot, String raw) {
+            // A value that is invalid (a legacy entry, a changed byte) is an
+            // empty list, and the next edit replaces it. One sealed under a key
+            // this process lacks is empty here and is never rewritten.
+            if (raw == null) return new ListRead(CacheSeal.Status.OPENED, List.of());
+            Decoded decoded = decode(namespace, slot, raw);
+            if (decoded.status != CacheSeal.Status.OPENED) return new ListRead(decoded.status, List.of());
             try {
-                List<Object> items = Json.list(Json.parse(json));
+                List<Object> items = Json.list(Json.parse(decoded.json));
                 List<String> out = new ArrayList<>();
                 if (items != null) for (Object item : items) if (item instanceof String id) out.add(id);
-                return out;
+                return new ListRead(CacheSeal.Status.OPENED, out);
             } catch (RuntimeException err) {
                 Caught.warn(err);
-                return List.of();
+                return new ListRead(CacheSeal.Status.INVALID, List.of());
             }
         }
 
@@ -370,6 +392,12 @@ public final class SessionIndex {
     }
 
     private record Entry(Tracked tracked, long createdAt, long lastUsedAt) {}
+
+    private record Decoded(CacheSeal.Status status, String json) {}
+
+    private record Read(CacheSeal.Status status, Entry entry) {}
+
+    private record ListRead(CacheSeal.Status status, List<String> ids) {}
 
     /**
      * The index a receiver builds by default: an in-memory store bounded at

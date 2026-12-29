@@ -317,7 +317,11 @@ class TokenCacheTest {
     void eachEndingEventRemovesExactlyItsSessionsThroughTheSharedStore() throws Exception {
         assertEquals(List.of(Events.SESSION_REVOKED, Events.ACCOUNT_DISABLED, Events.ACCOUNT_PURGED,
                 Events.CREDENTIAL_COMPROMISE, Events.SESSIONS_REVOKED), Events.DEFAULT_ENDING, "the default is unchanged");
-        assertTrue(Events.DEFAULT_EVENTS_REQUESTED.contains(Events.IDENTIFIER_CHANGED));
+        assertFalse(Events.DEFAULT_EVENTS_REQUESTED.contains(Events.IDENTIFIER_CHANGED), "the requested events are unchanged");
+        SignalsReceiver plain = new SignalsReceiver(stub.base, (ids, event) -> { }, Map.of(), null, 60_000L);
+        assertFalse(plain.eventsRequested().contains(Events.IDENTIFIER_CHANGED));
+        plain.endOn(Events.CACHE_REVOKING);
+        assertTrue(plain.eventsRequested().contains(Events.IDENTIFIER_CHANGED), "endOn requests what it names");
         for (String type : Events.DEFAULT_ENDING) endsThroughTheSharedStore(type, null, true);
     }
 
@@ -370,6 +374,84 @@ class TokenCacheTest {
             assertTrue(endedB.isEmpty(), type + ": no session ends");
             assertEquals(before, store.size(), type + ": the index is left alone");
             assertEquals(List.of("A-ada-1", "A-ada-2", "B-ada-3"), a.sessionIndex().byPerson("ada"), type);
+        }
+    }
+
+    @Test
+    void anEmailEventForgetsTheGrantsInProgressWhoseUserNamedThatAddress() throws Exception {
+        GnapClient gnap = stub.client(null);
+        Map<String, Object> user = Map.of("sub_ids", List.of(Map.of("format", "email", "email", "Ada@Example.com")));
+        GnapClient.GrantResult ada = gnap.requestGrant(null, user, null, true);
+        GnapClient.GrantResult other = gnap.requestGrant(null, Map.of("sub_ids", List.of(Map.of("format", "email", "email", "bob@example.com"))), null, true);
+        SignalsReceiver receiver = new SignalsReceiver(stub.base, (ids, event) -> { }, Map.of(), null, 60_000L);
+        receiver.setOnError(line -> { });
+        receiver.setAddSubjects(false);
+        gnap.attach(receiver);
+        try {
+            receiver.start();
+            queueOnly("jti-email", Events.ACCOUNT_PURGED, Map.of("format", "email", "email", "ada@EXAMPLE.com"));
+            receiver.pollOnce();
+        } finally {
+            receiver.stop();
+        }
+        int n = ConcurrencyStub.grantOf(ada.redirectUrl);
+        String ref = "ref-ada-" + n;
+        assertThrows(GnapError.class,
+                () -> gnap.finishRedirect(Map.of("hash", stub.finishHash(n, ref), "interact_ref", ref), List.of(ada.pending.id)));
+        assertEquals(1, gnap.forgetPendingOfEmail("BOB@example.com"));
+        assertEquals(0, gnap.forgetPendingOfEmail("bob@example.com"));
+        assertNotNull(other.pending);
+    }
+
+    @Test
+    void theContextOfAGrantInProgressSurvivesACollection() throws Exception {
+        GnapClient gnap = stub.client(null);
+        GnapClient.GrantResult started = gnap.requestGrant(null, null, "carol", true);
+        started.pending.context = new StringBuilder("the application's context");
+        String id = started.pending.id;
+        int n = ConcurrencyStub.grantOf(started.redirectUrl);
+        started = null;
+        for (int i = 0; i < 3; i++) {
+            System.gc();
+            Thread.sleep(20);
+        }
+        String ref = "ref-dave-" + n;
+        GnapError err = assertThrows(GnapError.class,
+                () -> gnap.finishRedirect(Map.of("hash", stub.finishHash(n, ref), "interact_ref", ref), List.of(id)));
+        assertTrue(err.getMessage().contains("somebody other"), err.getMessage());
+        assertEquals("the application's context", String.valueOf(err.context));
+    }
+
+    @Test
+    void aPushFinishScansOutsideTheLockAndClaimsOnce() throws Exception {
+        GnapClient gnap = stub.client(null);
+        for (int round = 0; round < 10; round++) {
+            List<GnapClient.GrantResult> started = new ArrayList<>();
+            for (int i = 0; i < 20; i++) started.add(gnap.requestGrant());
+            GnapClient.GrantResult target = started.get(round % 20);
+            int n = ConcurrencyStub.grantOf(target.redirectUrl);
+            String ref = "ref-push-" + n;
+            Map<String, Object> body = Map.of("hash", stub.finishHash(n, ref), "interact_ref", ref);
+            CyclicBarrier barrier = new CyclicBarrier(8);
+            List<Future<Object>> futures = new ArrayList<>();
+            for (int t = 0; t < 8; t++) {
+                futures.add(pool.submit(() -> {
+                    barrier.await(10, TimeUnit.SECONDS);
+                    try {
+                        return gnap.finishPush(body);
+                    } catch (GnapError err) {
+                        return err.getMessage();
+                    }
+                }));
+            }
+            int finished = 0;
+            for (Future<Object> future : futures) {
+                Object result = future.get(30, TimeUnit.SECONDS);
+                if (result instanceof GnapClient.Finished) finished++;
+                else assertTrue(String.valueOf(result).contains("already used"), String.valueOf(result));
+            }
+            assertEquals(1, finished, "round " + round);
+            assertEquals(1, stub.continues.get(n).get(), "round " + round);
         }
     }
 

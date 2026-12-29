@@ -10,7 +10,6 @@ import com.iyasec.pep.Pep;
 import com.iyasec.gnap.ssf.Events;
 import com.iyasec.gnap.ssf.SignalsReceiver;
 
-import java.lang.ref.WeakReference;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -84,14 +83,18 @@ public final class GnapClient {
     static final String USED = "gnap-used";
     static final String REVOKED = "gnap-revoked";
     static final String ROTATE = "gnap-rotate";
+    static final String PENDING_EMAIL = "gnap-pending-email";
 
     /**
-     * One sealed grant in progress. {@code subject} is the slot of the subject
-     * it asked for (or null), so a Shared Signals event can find it without
-     * opening every entry. {@code view} is the {@link Pending} the application
-     * was given, read only for its {@code context}.
+     * One sealed grant in progress. {@code subject} and {@code email} are the
+     * slots of the subject it asked for and of the email address its
+     * {@code user} named (each or both null), so a Shared Signals event finds
+     * it without opening every entry. {@code view} is the {@link Pending} the
+     * application was given, held until the grant finishes so that its
+     * {@code context} is there whenever the application set it; the finish
+     * reads nothing else from it.
      */
-    private record Held(String envelope, String subject, WeakReference<Pending> view) {
+    private record Held(String envelope, String subject, String email, Pending view) {
         @Override
         public String toString() {
             return "Held[<sealed>]";
@@ -198,7 +201,7 @@ public final class GnapClient {
         Map<String, Object> doc = Json.map(answer);
         if (doc != null && doc.get("interact") != null) {
             String redirect = redirect(doc);
-            Pending held = rememberPending(doc, clientNonce, expectedSub);
+            Pending held = rememberPending(doc, clientNonce, expectedSub, emailOf(user));
             return new GrantResult(redirect, held, null);
         }
         if (hasToken(answer)) {
@@ -410,6 +413,35 @@ public final class GnapClient {
     }
 
     /**
+     * {@link #forgetPendingOf} for a subject named by email address: forgets
+     * every grant in progress whose {@code user} named that address (an
+     * {@code email} subject identifier), compared without case.
+     */
+    public int forgetPendingOfEmail(String email) {
+        if (email == null || email.isEmpty()) return 0;
+        String slot = CacheSeal.slot(cacheKeys, PENDING_EMAIL, email.toLowerCase(java.util.Locale.ROOT));
+        synchronized (pending) {
+            int before = pending.size();
+            pending.values().removeIf(held -> slot.equals(held.email()));
+            return before - pending.size();
+        }
+    }
+
+    /** The address of the first {@code email} subject identifier in a {@code user} member, or null. */
+    private static String emailOf(Object user) {
+        Map<String, Object> doc = Json.map(user);
+        List<Object> ids = doc == null ? null : Json.list(doc.get("sub_ids"));
+        if (ids == null) return null;
+        for (Object id : ids) {
+            Map<String, Object> one = Json.map(id);
+            if (one != null && "email".equals(one.get("format")) && one.get("email") instanceof String email && !email.isBlank()) {
+                return email;
+            }
+        }
+        return null;
+    }
+
+    /**
      * Has a Shared Signals receiver the application configured also end this
      * client's grants in progress: each event in {@link Events#CACHE_REVOKING}
      * that names a subject forgets the grants in progress that asked for it
@@ -421,7 +453,11 @@ public final class GnapClient {
     public void attach(SignalsReceiver receiver) {
         if (receiver == null) return;
         for (String type : Events.CACHE_REVOKING) {
-            receiver.on(type, event -> forgetPendingOf(event.subject == null ? null : event.subject.get("person")));
+            receiver.on(type, event -> {
+                if (event.subject == null) return;
+                forgetPendingOf(event.subject.get("person"));
+                forgetPendingOfEmail(event.subject.get("email"));
+            });
         }
     }
 
@@ -469,7 +505,7 @@ public final class GnapClient {
         return url;
     }
 
-    private Pending rememberPending(Map<String, Object> answer, String clientNonce, String expectedSub) {
+    private Pending rememberPending(Map<String, Object> answer, String clientNonce, String expectedSub, String email) {
         Map<String, Object> interact = Json.map(answer.get("interact"));
         Object finish = interact == null ? null : interact.get("finish");
         if (!(finish instanceof String serverNonce) || serverNonce.isBlank()) {
@@ -489,7 +525,8 @@ public final class GnapClient {
         String slot = CacheSeal.slot(cacheKeys, PENDING, held.id);
         Held sealed = new Held(sealPending(slot, held),
                 expectedSub == null ? null : CacheSeal.slot(cacheKeys, PENDING_SUBJECT, expectedSub),
-                new WeakReference<>(held));
+                email == null ? null : CacheSeal.slot(cacheKeys, PENDING_EMAIL, email.toLowerCase(java.util.Locale.ROOT)),
+                held);
         synchronized (pending) {
             sweep();
             pending.put(slot, sealed);
@@ -526,20 +563,31 @@ public final class GnapClient {
         }
     }
 
-    /** The grant in progress a sealed entry holds, or null when it does not open. */
-    private Pending openPending(String slot, Held held) {
-        byte[] plain = CacheSeal.open(cacheKeys, PENDING, slot, held.envelope());
-        if (plain == null) return null;
+    /** A grant in progress opened, or why not. */
+    private record OpenedPending(CacheSeal.Status status, Pending item) {}
+
+    private static final OpenedPending INVALID_PENDING = new OpenedPending(CacheSeal.Status.INVALID, null);
+
+    /**
+     * The grant in progress a sealed entry holds. INVALID (a changed byte, a
+     * malformed entry) is deleted by the caller; MISSING_KEY is kept. This
+     * instance's own random key is always there, so the second does not
+     * happen today; it is handled the same way as everywhere else.
+     */
+    private OpenedPending openPending(String slot, Held held) {
+        CacheSeal.Opened opened = CacheSeal.read(cacheKeys, PENDING, slot, held.envelope());
+        if (opened.status() != CacheSeal.Status.OPENED) return new OpenedPending(opened.status(), null);
+        byte[] plain = opened.plaintext();
         Map<String, Object> doc;
         try {
             doc = Json.map(Json.parse(new String(plain, StandardCharsets.UTF_8)));
         } catch (RuntimeException err) {
             Caught.warn(err);
-            return null;
+            return INVALID_PENDING;
         } finally {
             Arrays.fill(plain, (byte) 0);
         }
-        if (doc == null) return null;
+        if (doc == null) return INVALID_PENDING;
         Pending item = new Pending();
         item.id = Json.text(doc.get("id"));
         item.clientNonce = Json.text(doc.get("clientNonce"));
@@ -551,36 +599,59 @@ public final class GnapClient {
         item.createdAt = doc.get("createdAt") instanceof Number number ? number.longValue() : 0L;
         item.instanceId = Json.text(doc.get("instanceId"));
         item.expectedSub = Json.text(doc.get("expectedSub"));
-        Pending view = held.view().get();
-        if (view != null) item.context = view.context;
-        return item;
+        item.context = held.view().context;
+        return new OpenedPending(CacheSeal.Status.OPENED, item);
     }
 
     /**
-     * Finds the grant in progress a finish belongs to and CLAIMS it: the
-     * "already used" check, the record of the use and the removal of the
-     * pending grant are one step under the lock, taken before the
+     * Finds the grant in progress a finish belongs to and CLAIMS it. The
+     * candidates are opened and their hashes compared OUTSIDE the lock; the
+     * claim (the "already used" check, the record of the use and the removal
+     * of that very entry) is one step under the lock, taken before the
      * continuation request, so only one caller ever continues a grant.
+     *
+     * <p>With {@code allowedIds} (the redirect finish) the candidates are
+     * found by their slots, in constant time. A push finish carries only the
+     * hash and the interaction reference, and the hash is over the grant's
+     * secret nonces and that reference, which is not known until the finish
+     * arrives, so no index can name the grant in advance: every grant in
+     * progress (at most 1,000) is a candidate.
      */
     private Pending match(String digest, String interactRef, Collection<String> allowedIds) {
         String usedSlot = CacheSeal.slot(cacheKeys, USED, digest);
+        List<Map.Entry<String, Held>> candidates = new ArrayList<>();
         synchronized (pending) {
             if (used.containsKey(usedSlot)) throw new GnapError("validation", "this interaction finish was already used");
-            List<String> slots = new ArrayList<>();
-            if (allowedIds == null) slots.addAll(pending.keySet());
-            else for (String id : allowedIds) if (id != null) slots.add(CacheSeal.slot(cacheKeys, PENDING, id));
-            for (String slot : slots) {
-                Held held = pending.get(slot);
-                if (held == null) continue;
-                Pending item = openPending(slot, held);
-                if (item == null) {
-                    // An entry that does not open is no grant in progress.
-                    pending.remove(slot);
-                    continue;
+            if (allowedIds == null) {
+                for (Map.Entry<String, Held> entry : pending.entrySet()) candidates.add(Map.entry(entry.getKey(), entry.getValue()));
+            } else {
+                for (String id : allowedIds) {
+                    if (id == null) continue;
+                    String slot = CacheSeal.slot(cacheKeys, PENDING, id);
+                    Held held = pending.get(slot);
+                    if (held != null) candidates.add(Map.entry(slot, held));
                 }
-                String expected = Hashes.interactionHash(item.clientNonce, item.serverNonce, interactRef, item.grantEndpoint);
-                if (!Hashes.hashEqual(digest, expected)) continue;
-                pending.remove(slot);
+            }
+        }
+        for (Map.Entry<String, Held> candidate : candidates) {
+            OpenedPending opened = openPending(candidate.getKey(), candidate.getValue());
+            if (opened.status() == CacheSeal.Status.INVALID) {
+                // An entry that does not open under the key it was sealed with is no grant in progress.
+                synchronized (pending) {
+                    pending.remove(candidate.getKey(), candidate.getValue());
+                }
+                continue;
+            }
+            if (opened.status() != CacheSeal.Status.OPENED) continue;
+            Pending item = opened.item();
+            String expected = Hashes.interactionHash(item.clientNonce, item.serverNonce, interactRef, item.grantEndpoint);
+            if (!Hashes.hashEqual(digest, expected)) continue;
+            synchronized (pending) {
+                if (used.containsKey(usedSlot)) throw new GnapError("validation", "this interaction finish was already used");
+                if (!pending.remove(candidate.getKey(), candidate.getValue())) {
+                    // Claimed by another caller between the scan and here, or forgotten.
+                    throw new GnapError("validation", "this interaction finish was already used");
+                }
                 if (System.currentTimeMillis() - item.createdAt > pendingTtlMs()) {
                     throw new GnapError("validation", "the approval took too long; start again");
                 }
@@ -844,8 +915,9 @@ public final class GnapClient {
         var oldest = pending.entrySet().iterator();
         while (oldest.hasNext()) {
             Map.Entry<String, Held> entry = oldest.next();
-            Pending item = openPending(entry.getKey(), entry.getValue());
-            if (item != null && item.createdAt >= cutoff) break;
+            OpenedPending opened = openPending(entry.getKey(), entry.getValue());
+            if (opened.status() == CacheSeal.Status.MISSING_KEY) break;
+            if (opened.status() == CacheSeal.Status.OPENED && opened.item().createdAt >= cutoff) break;
             oldest.remove();
         }
         while (pending.size() > 1000) pending.remove(pending.keySet().iterator().next());

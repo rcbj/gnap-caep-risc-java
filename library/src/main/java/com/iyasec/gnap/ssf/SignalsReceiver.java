@@ -141,6 +141,9 @@ public final class SignalsReceiver {
         return this;
     }
 
+    /** The event types this receiver asks a new stream for, and adds to a reused one. */
+    public List<String> eventsRequested() { return List.copyOf(eventsRequested); }
+
     /** The session index in use. */
     public SessionIndex.Index sessionIndex() { return index; }
 

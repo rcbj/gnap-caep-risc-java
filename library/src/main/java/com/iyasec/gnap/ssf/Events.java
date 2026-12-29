@@ -41,7 +41,7 @@ public final class Events {
     public static final List<String> DEFAULT_EVENTS_REQUESTED = List.of(
             SESSION_REVOKED, CREDENTIAL_CHANGE, ASSURANCE_LEVEL_CHANGE, TOKEN_CLAIMS_CHANGE,
             ACCOUNT_DISABLED, ACCOUNT_ENABLED, ACCOUNT_PURGED, CREDENTIAL_COMPROMISE,
-            SESSIONS_REVOKED, ACCOUNT_CREDENTIAL_CHANGE_REQUIRED, IDENTIFIER_CHANGED);
+            SESSIONS_REVOKED, ACCOUNT_CREDENTIAL_CHANGE_REQUIRED);
     /**
      * The events that end the sessions they name by default: the receiver
      * calls {@code onEndSessions} and removes them from its session index.
