@@ -9,6 +9,7 @@ import com.iyasec.gnap.ssf.SessionStore;
 import com.iyasec.gnap.ssf.SignalsReceiver;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
@@ -56,6 +57,17 @@ class TokenCacheTest {
     static void down() {
         if (pool != null) pool.shutdownNow();
         if (stub != null) stub.close();
+    }
+
+    /**
+     * A receiver polls once as it starts, so a SET another test left queued
+     * (unacknowledged when its receiver stopped) would reach this one.
+     */
+    @BeforeEach
+    void emptyTheQueue() {
+        synchronized (stub.queue) {
+            stub.queue.clear();
+        }
     }
 
     /** Drops every SET another test left queued, so a poll delivers only this test's. */
@@ -320,6 +332,7 @@ class TokenCacheTest {
             a.track(new SessionIndex.Tracked("A-bob-1", "bob", "bob@example.com", "sid-bob-1", null));
             b.track(new SessionIndex.Tracked("B-ada-3", "ada", "ada@example.com", "sid-ada-3", null));
             try {
+                emptyTheQueue();
                 b.start();
                 queueOnly("jti-each-" + (jti++), type, issSub("ada"));
                 b.pollOnce();
@@ -388,6 +401,7 @@ class TokenCacheTest {
             SignalsReceiver b = sharing(store, keys, ended);
             for (int i = 0; i < 20; i++) a.track(new SessionIndex.Tracked("ada-" + i, "ada", null, null, null));
             try {
+                emptyTheQueue();
                 b.start();
                 queueOnly("jti-race-" + round, Events.SESSIONS_REVOKED, issSub("ada"));
                 CyclicBarrier barrier = new CyclicBarrier(9);
