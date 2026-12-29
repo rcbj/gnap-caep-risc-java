@@ -60,6 +60,10 @@ The mechanism is `COPY demo demo` plus `.dockerignore`'s `demo/generated/*` and 
 
 `docker compose up --build` builds the demo image and starts `com.iyasec.gnap.demo.Demo` in that container. `PORT` defaults to 3000 and is the bind port. Loopback redirect and finish URLs follow `PORT`. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. `GET /healthz` returns `ok`. `GET /live-status` reports the sign-in, the Shared Signals events this process has accepted, and, once the client is loaded, the embedded PEP's status. It does not include tokens. `GET /pep-status` is that PEP status for a signed-in browser. `ssf.pollIntervalMs` is a millisecond interval.
 
+## State the client keeps
+
+`docs/token-cache.md` is the reference. `GnapClient` keeps grants in progress sealed (`CacheSeal`, AES-256-GCM, under `CacheKeyProvider.random()` made per instance) in slots that are `CacheSeal.slot` hashes, and the used finishes and revoked continuations as slots only; it keeps no grant. `rotate` is single-flight per manage URI and token. The receiver's `SessionIndex.Index` sits over a `SessionStore` (default `SessionStore.Memory`, sealed under a random key; an application store and `CacheKeyProvider.of` are opt-in); every change after a read is a `compareAndSet`, and a lookup drops list names whose session entry is gone. `Events.DEFAULT_ENDING` lists the events that end sessions; `GnapClient.attach(receiver)` also forgets the grants in progress of that subject. Lifetimes are `Config.Resolved.tokenCache` (`tokenCache.idleTimeoutSec`, `tokenCache.absoluteLifetimeSec`), checked at read, never on a timer. Every class holding a token, nonce or key overrides `toString()` with `<redacted>`, and `TokenCacheTest` asserts it: a new such field needs the same.
+
 ## Signals
 
 Omitted or `true` keeps CAEP and RISC on, and the resolved configuration omits `signals`. `false` does not start the receiver, does not require transmitter metadata, drops `ssf.read` and `ssf.manage`, and is kept on the resolved configuration. Anything else raises `signals must be true or false`.

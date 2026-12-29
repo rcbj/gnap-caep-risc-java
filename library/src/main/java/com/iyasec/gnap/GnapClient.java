@@ -7,11 +7,16 @@ import com.iyasec.pep.Access;
 import com.iyasec.pep.Decision;
 import com.iyasec.pep.Pep;
 
+import com.iyasec.gnap.ssf.Events;
+import com.iyasec.gnap.ssf.SignalsReceiver;
+
+import java.lang.ref.WeakReference;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -19,6 +24,9 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 
 /**
  * Server-side GNAP client. The private key stays in this process. Tokens are key-bound.
@@ -31,15 +39,29 @@ import java.util.Set;
  * it. The discovery document, the subject formats, the issuer's keys and the
  * instance identifier are published immutably through volatile fields, and each
  * is fetched once by a single flight. A {@link Grant} is a value held by one
- * session; rotating it returns a new one.
+ * session; rotating it returns a new one, and concurrent rotations of one grant
+ * are one request whose result every caller gets.
+ *
+ * <p>State kept here (docs/token-cache.md): each grant in progress is sealed
+ * with AES-256-GCM under a random key generated with this instance and held
+ * only in its memory, in a slot that is a keyed hash of its id. The finishes
+ * already used and the continuations revoked are kept as keyed hashes only.
+ * Grants themselves are returned to the application, which keeps them.
  */
 public final class GnapClient {
     private static final Set<String> FRONT = Set.of("access_token", "id_token", "token", "value", "continue", "refresh_token");
     /** How many revoked continuation URIs {@link #decideGrant} remembers. */
     private static final int REVOKED_REMEMBERED = 10_000;
     private final Config.Resolved config;
-    /** Guarded by itself. Insertion order is the eviction order. */
+    /** Seals {@link #pending} and keys every map here; random, in memory only. */
+    private final CacheKeyProvider cacheKeys = CacheKeyProvider.random();
+    /**
+     * Slots ({@link CacheSeal#slot}) of revoked continuation URIs. Guarded by
+     * itself. Insertion order is the eviction order.
+     */
     private final Set<String> revoked = new LinkedHashSet<>();
+    /** Rotations in flight, by a slot of the manage URI and token: one per grant. */
+    private final ConcurrentHashMap<String, CompletableFuture<Grant>> rotating = new ConcurrentHashMap<>();
     /** Unmodifiable once published; {@link #discoverLock} makes the fetch a single flight. */
     private volatile Map<String, Object> metadata;
     private volatile String instanceId;
@@ -50,9 +72,31 @@ public final class GnapClient {
     private volatile List<Map<String, Object>> jwks;
     private final Object discoverLock = new Object();
     private final Object jwksLock = new Object();
-    /** Guarded by itself, as is {@link #used}: one lock for both. */
-    private final Map<String, Pending> pending = new LinkedHashMap<>();
+    /**
+     * Grants in progress, by the slot of their id, each sealed. Guarded by
+     * itself, as is {@link #used} (slots of the finish hashes already used):
+     * one lock for both. Insertion order is creation order.
+     */
+    private final Map<String, Held> pending = new LinkedHashMap<>();
     private final Map<String, Boolean> used = new LinkedHashMap<>();
+    static final String PENDING = "gnap-pending";
+    static final String PENDING_SUBJECT = "gnap-pending-subject";
+    static final String USED = "gnap-used";
+    static final String REVOKED = "gnap-revoked";
+    static final String ROTATE = "gnap-rotate";
+
+    /**
+     * One sealed grant in progress. {@code subject} is the slot of the subject
+     * it asked for (or null), so a Shared Signals event can find it without
+     * opening every entry. {@code view} is the {@link Pending} the application
+     * was given, read only for its {@code context}.
+     */
+    private record Held(String envelope, String subject, WeakReference<Pending> view) {
+        @Override
+        public String toString() {
+            return "Held[<sealed>]";
+        }
+    }
 
     private GnapClient(Config.Resolved config) {
         this.config = config;
@@ -131,6 +175,7 @@ public final class GnapClient {
         byte[] nonce = new byte[24];
         new SecureRandom().nextBytes(nonce);
         String clientNonce = Json.b64url(nonce);
+        Arrays.fill(nonce, (byte) 0);
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("access_token", Json.obj("access", rights));
         body.put("client", clientMember());
@@ -230,14 +275,57 @@ public final class GnapClient {
         return Http.send(url, method, proof, body, tls(), "protocol");
     }
 
+    /**
+     * Rotates the access token (RFC 9635 section 6.1). Concurrent calls for
+     * one grant (the same manage URI and token) are one request: the first
+     * caller sends it and every other caller waits for its result, so a
+     * token is never presented for rotation twice. A grant revoked while its
+     * rotation ran is not handed back.
+     */
     public Grant rotate(Grant grant) {
         if (grant.manage == null) throw new GnapError("protocol", "this access token has no manage URI");
+        String key = CacheSeal.slot(cacheKeys, ROTATE, grant.manage.uri + "\n" + grant.manage.accessToken);
+        CompletableFuture<Grant> mine = new CompletableFuture<>();
+        CompletableFuture<Grant> running = rotating.putIfAbsent(key, mine);
+        if (running != null) return joinRotation(running);
+        try {
+            Grant next = rotateNow(grant);
+            mine.complete(next);
+            return next;
+        } catch (RuntimeException err) {
+            mine.completeExceptionally(err);
+            throw err;
+        } finally {
+            rotating.remove(key, mine);
+        }
+    }
+
+    private Grant rotateNow(Grant grant) {
         checkSameOrigin(grant.manage.uri, "manage.uri");
         Object answer = signedJson("POST", grant.manage.uri, null, grant.manage.accessToken);
         if (!hasToken(answer)) throw new GnapError("protocol", "the rotation returned no access token");
         Grant next = grantFrom(answer, grant);
         if (!grant.bearer && next.bearer) throw new GnapError("validation", "rotating a key-bound token returned a bearer token");
+        if (next.continuation != null && isRevoked(next.continuation.uri)) {
+            throw new GnapError("validation", "the grant was revoked while its access token was rotated");
+        }
         return next;
+    }
+
+    private static Grant joinRotation(CompletableFuture<Grant> running) {
+        try {
+            return running.get();
+        } catch (ExecutionException err) {
+            Caught.error(err);
+            Throwable cause = err.getCause();
+            if (cause instanceof RuntimeException runtime) throw runtime;
+            if (cause instanceof Error error) throw error;
+            throw new GnapError("protocol", "the rotation failed", cause);
+        } catch (InterruptedException err) {
+            Caught.error(err);
+            Thread.currentThread().interrupt();
+            throw new GnapError("protocol", "interrupted while waiting for a rotation", err);
+        }
     }
 
     public void revoke(Grant grant) {
@@ -283,10 +371,11 @@ public final class GnapClient {
     /** Records a continuation URI {@link #decideGrant} treats as revoked. Tests call this without HTTP. */
     void rememberRevoked(String uri) {
         if (uri == null || uri.isEmpty()) return;
+        String slot = CacheSeal.slot(cacheKeys, REVOKED, uri);
         synchronized (revoked) {
             // Recording one again makes it the newest, as appending to a queue did.
-            revoked.remove(uri);
-            revoked.add(uri);
+            revoked.remove(slot);
+            revoked.add(slot);
             if (revoked.size() > REVOKED_REMEMBERED) {
                 var oldest = revoked.iterator();
                 oldest.next();
@@ -296,8 +385,42 @@ public final class GnapClient {
     }
 
     boolean isRevoked(String uri) {
+        if (uri == null) return false;
+        String slot = CacheSeal.slot(cacheKeys, REVOKED, uri);
         synchronized (revoked) {
-            return revoked.contains(uri);
+            return revoked.contains(slot);
+        }
+    }
+
+    /**
+     * Forgets every grant in progress that asked for this subject, so an
+     * approval that finishes after the subject's sessions were revoked, its
+     * account disabled or its credentials changed is refused ("matches no
+     * grant in progress"). {@link #attach} calls it for each such Shared
+     * Signals event. Returns how many it forgot.
+     */
+    public int forgetPendingOf(String subject) {
+        if (subject == null || subject.isEmpty()) return 0;
+        String slot = CacheSeal.slot(cacheKeys, PENDING_SUBJECT, subject);
+        synchronized (pending) {
+            int before = pending.size();
+            pending.values().removeIf(held -> slot.equals(held.subject()));
+            return before - pending.size();
+        }
+    }
+
+    /**
+     * Has a Shared Signals receiver the application configured also end this
+     * client's grants in progress: each event in {@link Events#DEFAULT_ENDING}
+     * that names a subject forgets the grants in progress that asked for it
+     * ({@link #forgetPendingOf}). The receiver's own work (ending the tracked
+     * sessions, {@code onEndSessions}, Remove Subject) is unchanged. Call
+     * before {@link SignalsReceiver#start}. Without a receiver nothing changes.
+     */
+    public void attach(SignalsReceiver receiver) {
+        if (receiver == null) return;
+        for (String type : Events.DEFAULT_ENDING) {
+            receiver.on(type, event -> forgetPendingOf(event.subject == null ? null : event.subject.get("person")));
         }
     }
 
@@ -362,11 +485,74 @@ public final class GnapClient {
         held.createdAt = System.currentTimeMillis();
         held.instanceId = instanceId;
         held.expectedSub = expectedSub;
+        String slot = CacheSeal.slot(cacheKeys, PENDING, held.id);
+        Held sealed = new Held(sealPending(slot, held),
+                expectedSub == null ? null : CacheSeal.slot(cacheKeys, PENDING_SUBJECT, expectedSub),
+                new WeakReference<>(held));
         synchronized (pending) {
             sweep();
-            pending.put(held.id, held);
+            pending.put(slot, sealed);
         }
         return held;
+    }
+
+    /** How long a grant in progress is kept: {@code transactionTtlSec}, capped by the absolute lifetime. */
+    private long pendingTtlMs() {
+        long ttl = config.transactionTtlSec * 1000;
+        long absolute = config.tokenCache.absoluteSec * 1000;
+        return absolute > 0 ? Math.min(ttl, absolute) : ttl;
+    }
+
+    private String sealPending(String slot, Pending item) {
+        Map<String, Object> doc = new LinkedHashMap<>();
+        doc.put("id", item.id);
+        doc.put("clientNonce", item.clientNonce);
+        doc.put("serverNonce", item.serverNonce);
+        doc.put("continueUri", item.continuation.uri);
+        doc.put("continueToken", item.continuation.accessToken);
+        if (item.continuation.wait != null) doc.put("continueWait", item.continuation.wait);
+        doc.put("continueNotBefore", item.continueNotBefore);
+        doc.put("grantEndpoint", item.grantEndpoint);
+        doc.put("createdAt", item.createdAt);
+        doc.put("lastUsedAt", item.createdAt);
+        if (item.instanceId != null) doc.put("instanceId", item.instanceId);
+        if (item.expectedSub != null) doc.put("expectedSub", item.expectedSub);
+        byte[] plain = Json.dumps(doc).getBytes(StandardCharsets.UTF_8);
+        try {
+            return CacheSeal.seal(cacheKeys, PENDING, slot, plain);
+        } finally {
+            Arrays.fill(plain, (byte) 0);
+        }
+    }
+
+    /** The grant in progress a sealed entry holds, or null when it does not open. */
+    private Pending openPending(String slot, Held held) {
+        byte[] plain = CacheSeal.open(cacheKeys, PENDING, slot, held.envelope());
+        if (plain == null) return null;
+        Map<String, Object> doc;
+        try {
+            doc = Json.map(Json.parse(new String(plain, StandardCharsets.UTF_8)));
+        } catch (RuntimeException err) {
+            Caught.warn(err);
+            return null;
+        } finally {
+            Arrays.fill(plain, (byte) 0);
+        }
+        if (doc == null) return null;
+        Pending item = new Pending();
+        item.id = Json.text(doc.get("id"));
+        item.clientNonce = Json.text(doc.get("clientNonce"));
+        item.serverNonce = Json.text(doc.get("serverNonce"));
+        item.continuation = new Continuation(Json.text(doc.get("continueUri")), Json.text(doc.get("continueToken")),
+                doc.get("continueWait") instanceof Number number ? number.doubleValue() : null);
+        item.continueNotBefore = doc.get("continueNotBefore") instanceof Number number ? number.longValue() : 0L;
+        item.grantEndpoint = Json.text(doc.get("grantEndpoint"));
+        item.createdAt = doc.get("createdAt") instanceof Number number ? number.longValue() : 0L;
+        item.instanceId = Json.text(doc.get("instanceId"));
+        item.expectedSub = Json.text(doc.get("expectedSub"));
+        Pending view = held.view().get();
+        if (view != null) item.context = view.context;
+        return item;
     }
 
     /**
@@ -376,17 +562,28 @@ public final class GnapClient {
      * continuation request, so only one caller ever continues a grant.
      */
     private Pending match(String digest, String interactRef, Collection<String> allowedIds) {
+        String usedSlot = CacheSeal.slot(cacheKeys, USED, digest);
         synchronized (pending) {
-            if (used.containsKey(digest)) throw new GnapError("validation", "this interaction finish was already used");
-            for (Pending item : pending.values()) {
-                if (allowedIds != null && !allowedIds.contains(item.id)) continue;
+            if (used.containsKey(usedSlot)) throw new GnapError("validation", "this interaction finish was already used");
+            List<String> slots = new ArrayList<>();
+            if (allowedIds == null) slots.addAll(pending.keySet());
+            else for (String id : allowedIds) if (id != null) slots.add(CacheSeal.slot(cacheKeys, PENDING, id));
+            for (String slot : slots) {
+                Held held = pending.get(slot);
+                if (held == null) continue;
+                Pending item = openPending(slot, held);
+                if (item == null) {
+                    // An entry that does not open is no grant in progress.
+                    pending.remove(slot);
+                    continue;
+                }
                 String expected = Hashes.interactionHash(item.clientNonce, item.serverNonce, interactRef, item.grantEndpoint);
                 if (!Hashes.hashEqual(digest, expected)) continue;
-                pending.remove(item.id);
-                if (System.currentTimeMillis() - item.createdAt > config.transactionTtlSec * 1000) {
+                pending.remove(slot);
+                if (System.currentTimeMillis() - item.createdAt > pendingTtlMs()) {
                     throw new GnapError("validation", "the approval took too long; start again");
                 }
-                used.put(digest, Boolean.TRUE);
+                used.put(usedSlot, Boolean.TRUE);
                 if (used.size() > 1000) used.remove(used.keySet().iterator().next());
                 return item;
             }
@@ -640,8 +837,16 @@ public final class GnapClient {
 
     /** Called with the {@link #pending} lock held. */
     private void sweep() {
-        long cutoff = System.currentTimeMillis() - config.transactionTtlSec * 1000;
-        pending.entrySet().removeIf(entry -> entry.getValue().createdAt < cutoff);
+        // Insertion order is creation order, so the expired entries are the
+        // oldest: opened from the front until the first one still live.
+        long cutoff = System.currentTimeMillis() - pendingTtlMs();
+        var oldest = pending.entrySet().iterator();
+        while (oldest.hasNext()) {
+            Map.Entry<String, Held> entry = oldest.next();
+            Pending item = openPending(entry.getKey(), entry.getValue());
+            if (item != null && item.createdAt >= cutoff) break;
+            oldest.remove();
+        }
         while (pending.size() > 1000) pending.remove(pending.keySet().iterator().next());
     }
 
@@ -715,6 +920,12 @@ public final class GnapClient {
             this.accessToken = accessToken;
             this.wait = wait;
         }
+
+        /** The access token is never printed. */
+        @Override
+        public String toString() {
+            return "Continuation[uri=" + uri + ", accessToken=<redacted>, wait=" + wait + "]";
+        }
     }
 
     public static final class Pending {
@@ -728,6 +939,13 @@ public final class GnapClient {
         public Object context;
         public String instanceId;
         public String expectedSub;
+
+        /** The nonces and the continuation token are never printed. */
+        @Override
+        public String toString() {
+            return "Pending[id=<redacted>, clientNonce=<redacted>, serverNonce=<redacted>, continuation=" + continuation
+                    + ", createdAt=" + createdAt + ", expectedSub=" + expectedSub + "]";
+        }
     }
 
     public static final class Grant {
@@ -741,6 +959,13 @@ public final class GnapClient {
         public String instanceId;
         public Subject.Person subject;
         public String grantId;
+
+        /** The access token and the manage and continuation tokens are never printed. */
+        @Override
+        public String toString() {
+            return "Grant[accessToken=<redacted>, bearer=" + bearer + ", expiresAt=" + expiresAt + ", manage=" + manage
+                    + ", continuation=" + continuation + ", subject=" + (subject == null ? null : subject.sub) + ", grantId=" + grantId + "]";
+        }
     }
 
     public static final class GrantResult {
@@ -753,11 +978,21 @@ public final class GnapClient {
             this.pending = pending;
             this.grant = grant;
         }
+
+        @Override
+        public String toString() {
+            return "GrantResult[redirectUrl=" + redirectUrl + ", pending=" + pending + ", grant=" + grant + "]";
+        }
     }
 
     public static final class Finished {
         public final Grant grant;
 
         public Finished(Grant grant) { this.grant = grant; }
+
+        @Override
+        public String toString() {
+            return "Finished[grant=" + grant + "]";
+        }
     }
 }

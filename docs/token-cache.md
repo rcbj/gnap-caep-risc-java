@@ -1,0 +1,87 @@
+---
+title: State the client keeps
+---
+
+# State the client keeps
+
+`GnapClient` returns every grant to the application, and the application keeps it: the library has no grant cache. What the library itself keeps between calls is small, and this page says how each piece is protected:
+
+| State | Where | Keyed by | Value | Lifetime |
+|---|---|---|---|---|
+| Grants in progress (between `requestGrant` and the finish) | `GnapClient`, in memory | A keyed hash of the pending id | Sealed with AES-256-GCM: the finish nonces and the continuation URI and token | `transactionTtlSec` (600 s), capped by `tokenCache.absoluteLifetimeSec`; at most 1,000 |
+| Finishes already used | `GnapClient`, in memory | A keyed hash of the interaction hash | none | The newest 1,000 |
+| Continuations revoked (`revoke`) | `GnapClient`, in memory | A keyed hash of the continuation URI | none | The newest 10,000 |
+| Rotations in flight | `GnapClient`, in memory | A keyed hash of the manage URI and token | The rotation's result, while it runs | Until the rotation answers |
+| The Shared Signals session index | `SignalsReceiver`'s `SessionIndex.Index`, over a `SessionStore` | Keyed hashes of the local session id, the subject, the email address and the provider session | Sealed with AES-256-GCM when the index has a key provider | The entry's own `expiresAt`, and `absoluteLifetimeSec` (30 days) |
+
+## What is on by default
+
+Nothing below needs configuration, a service, or a dependency the library did not already have. AES-GCM and HMAC-SHA-256 are the JDK's own (`javax.crypto`).
+
+- **Sealed entries.** Each grant in progress, and each entry of the receiver's default session index, is an envelope `{"v":1,"kid":…,"nonce":…,"ct":…}`: AES-256-GCM with a fresh random 12-byte nonce per write and a 128-bit tag. The additional authenticated data is `"iya-token-cache/v1"`, the store's namespace, the slot and the kid, each as a four-byte big-endian length and its UTF-8 bytes, so an envelope copied to another slot does not open. The key is `CacheKeyProvider.random()`: 32 random bytes made when the `GnapClient` (or the index) is built, held only in that object's memory, never written anywhere and never printed.
+- **Hashed slot keys.** No map is keyed by an identifier. The slot is base64url HMAC-SHA-256 under the provider's index key of the namespace and the identifier (length-prefixed), or SHA-256 of the same bytes when an application store has no provider.
+- **Lifetimes checked at read.** There is no timer. A grant in progress older than its lifetime is refused at the finish and dropped at the next insert; an index entry past its lifetime is deleted when it is read and reported as absent. The size bounds stay at the insert.
+- **Compare-and-set.** Every change the session index makes after a read is a compare-and-set on the store, atomic in the built-in `SessionStore.Memory`.
+- **Single-flight rotation.** Concurrent `rotate` or `ensureFresh` calls for one grant (the same manage URI and token) send one request, and every caller gets its result. A grant revoked with `revoke` while its rotation ran is not handed back.
+- **Redaction.** `toString()` of `Grant`, `Continuation`, `Pending`, `GrantResult`, `Finished`, `GnapError.Continuation`, `Keys.ClientKey`, `SignalsReceiver.Unauthorized`, `SessionIndex.Tracked`, `CacheKeyProvider` and its `CacheKey` prints `<redacted>` in place of every token, nonce, key, local session id and provider session. No log line or error message of the library carries one.
+- **Wiping.** Plaintext entries and key bytes held as `byte[]` are overwritten with zeros (`Arrays.fill`) once used.
+- **Revocation on Shared Signals, when you run the receiver.** See below. Without a receiver nothing changes.
+
+## Options
+
+| Option | Default | What it does |
+|---|---|---|
+| `tokenCache.idleTimeoutSec` | `86400` (24 h) | The idle timeout, in seconds; `0` turns it off. Read into `Config.Resolved.tokenCache`. Grants in progress do not use it (they live minutes); pass `config().tokenCache` to a `SessionIndex.Index` to use it there (below). |
+| `tokenCache.absoluteLifetimeSec` | `2592000` (30 days) | The absolute lifetime, in seconds; `0` turns it off. It caps `transactionTtlSec` for grants in progress. |
+| `SessionIndex.Index(store, keys)` | off | Opt-in. Your own `SessionStore` (Redis, SQL, …) for the receiver's index, passed to `SignalsReceiver.useSessionIndex` before `start`. Several processes over one store end a session wherever it was tracked. |
+| `CacheKeyProvider.of(keys, currentKid, indexKey)` | off | Opt-in. The keys for that store, the same in every process: 32-byte AES keys by kid, the kid to seal with, and a 32-byte index key. Rotate by adding a key and making it current: entries are read by the kid in their envelope, so older ones stay readable until they expire. Keep the index key, or every entry is lost. A KMS is your own `CacheKeyProvider` implementation; the library has no KMS dependency. |
+
+```java
+SessionStore shared = new MyRedisSessionStore(redis);   // implements SessionStore
+CacheKeyProvider keys = CacheKeyProvider.of(Map.of("2026-12", aesKey), "2026-12", indexKey);
+receiver.useSessionIndex(new SessionIndex.Index(shared, keys));
+gnap.attach(receiver);
+receiver.start();
+```
+
+**An application store with no key provider** keeps working: its values are plain JSON as before (the slots are still SHA-256 hashes), and the index logs one warning that names `SessionIndex.Index(store, CacheKeyProvider.of(...))`. **With a key provider**, a value that does not open (a legacy plaintext entry, a key the provider no longer has, a changed byte) is no session: it is deleted, and the person signs in again. It is never an error your code has to handle.
+
+**The index's idle timeout is off by default.** An index entry is read only when a Shared Signals event arrives, so timing it out while your session lives on would only stop a revocation from reaching that session. If you turn it on (`new SessionIndex.Index(store, keys, config().tokenCache)`), call `receiver.touch(localId)` on each request; it writes `lastUsedAt` back at most once a minute, by compare-and-set.
+
+### Your store's compare-and-set
+
+`SessionStore.compareAndSet(key, expected, next)` replaces a value only if it still equals the one read (`next == null` removes it). The interface's default reads, compares and writes under the store object's monitor, which is atomic in one process only. A store several processes share should implement it with its own conditional write: a Redis `WATCH`/`MULTI` or a script, or SQL `UPDATE … WHERE value = ?`. `keys(prefix)` lists keys for `start`'s Add Subject of sessions tracked before it; its default lists none, which is right for a shared store.
+
+## Revocation on Shared Signals
+
+When the application has configured and started a `SignalsReceiver`, these events end the sessions they name. The receiver calls your `onEndSessions`, removes them from the session index through its store (so every process that shares the store sees it), and sends Remove Subject when the person has no session left:
+
+| Event | Sessions ended |
+|---|---|
+| CAEP `session-revoked` | The provider session (`sid`) the subject names; every session of the person when it names none |
+| CAEP `credential-change`, `token-claims-change` | Every session of the person: the next request signs in again and gets a grant that reflects the change |
+| RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, `identifier-changed` | Every session of the person |
+
+`identifier-changed` is in the events a new stream requests. `gnap.attach(receiver)` also has these events forget the grants in progress that asked for that person (`requestGrant(…, expectedSub, …)`), so an approval that comes back after the revocation is refused; `forgetPendingOf(subject)` does the same by hand. Other events are delivered to your handlers and change nothing.
+
+## Upgrading
+
+The slots changed: entries are no longer keyed by the identifier. A session index kept in a store that outlives the process, which earlier versions did not offer, starts empty; with the built-in memory store nothing is kept across a restart anyway. `GnapClient.Pending.context` is read from the `Pending` object `requestGrant` returned, so keep a reference to it while the grant is in progress if you set `context`.
+
+## What Java cannot wipe
+
+A `String` cannot be overwritten. Tokens arrive as `String` (the JSON parser's), the public `Grant` and `Pending` fields are `String`, and the decrypted JSON of an entry is a `String` while it is parsed. Those copies stay in the heap until it is collected. The library wipes the `byte[]` copies it owns.
+
+## Process hardening (operator's opt-in)
+
+The library changes nothing about the process. A core dump or heap dump holds whatever is in memory, keys included. To keep them from being written:
+
+- `ulimit -c 0` (or `LimitCORE=0` in a systemd unit) before the JVM starts;
+- `-XX:-CreateCoredumpOnCrash`, and no `-XX:+HeapDumpOnOutOfMemoryError` in production;
+- restrict who can attach to the process (`jcmd`, a debugger): `kernel.yama.ptrace_scope` 1 or more, and no JMX or JDWP port open.
+
+Java has no portable call for `prctl(PR_SET_DUMPABLE)` or `mlock` before the foreign function API, and the library's bytecode is Java 17, so there is no helper here.
+
+## Sender-constrained tokens
+
+Unchanged: every GNAP access token is bound to the client key (`keyProof` `mtls`, `httpsig` or `jwsd`), and a bearer token is refused unless `requireBoundTokens` is `false`.

@@ -176,6 +176,10 @@ The demo image build copies that file into the image at `/app/demo/generated/idp
 
 The container entrypoint also refreshes the file from the provider at start (`com.iyasec.gnap.demo.TrustChain`), because a development iya-sts makes a new CA when it restarts. The refresh first verifies the provider against the file it already has (PKIX to one of its certificates, and the host name against the leaf), which covers a reissued listener certificate. Only when that file cannot verify the chain (no file yet, or a new CA) does it take the chain on first use: the presented chain must still verify up to the top certificate it presents and name the host, and the refresh prints the trust anchor's subject and SHA-256 fingerprint to compare with the Root CA on iya-sts's PKI page. A failed refresh keeps the file from the build. `TLS_CA_REFRESH=0` turns the refresh off. `python3 scripts/trust_chain.py --config demo/gnap.json` refreshes it by hand.
 
+## State the client keeps
+
+Grants are returned to your application, which keeps them. The grants in progress, the finishes already used, the revoked continuations and the Shared Signals session index are kept by the library: sealed with AES-256-GCM under a random in-memory key, keyed by HMAC-SHA-256 hashes, with lifetimes checked at read (`tokenCache.idleTimeoutSec`, `tokenCache.absoluteLifetimeSec`). Concurrent rotations of one grant are one request, and `toString()` never prints a token or a key. A shared session store with its own keys is opt-in. [State the client keeps](docs/token-cache.md) lists every option and default.
+
 ## Signature and encryption algorithms
 
 What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).

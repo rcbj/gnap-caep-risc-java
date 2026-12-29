@@ -89,6 +89,12 @@ public final class Keys {
         public byte[] sign(byte[] data) {
             return signer.sign(alg, data);
         }
+
+        /** The private key is never printed. */
+        @Override
+        public String toString() {
+            return "ClientKey[proof=" + proof + ", alg=" + alg + ", kid=" + kid + ", privateKey=<redacted>]";
+        }
     }
 
     public static boolean verify(PublicKey key, String alg, byte[] data, byte[] signature) {

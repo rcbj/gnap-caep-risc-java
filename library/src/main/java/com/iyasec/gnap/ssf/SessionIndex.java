@@ -3,17 +3,49 @@
 
 package com.iyasec.gnap.ssf;
 
+import com.iyasec.gnap.CacheKeyProvider;
+import com.iyasec.gnap.CacheLifetimes;
+import com.iyasec.gnap.CacheSeal;
+import com.iyasec.gnap.Caught;
+import com.iyasec.gnap.Json;
 import com.iyasec.gnap.Subject;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
+import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
-/** Which local sessions belong to which person and which provider session. */
+/**
+ * Which local sessions belong to which person and which provider session
+ * (docs/token-cache.md).
+ *
+ * <p>An {@link Index} keeps four kinds of entry in a {@link SessionStore}:
+ * {@code session/<slot>}, one per local session, and {@code person/},
+ * {@code email/} and {@code sid/} entries, each the list of local sessions
+ * one subject, address or provider session holds. Every slot is a keyed
+ * hash ({@link CacheSeal#slot}), never the identifier, and every value is
+ * sealed with AES-256-GCM when the index has a key provider. Every change
+ * after a read is a compare-and-set, so indexes in several processes over one
+ * store do not lose each other's changes. A list may name a session that is
+ * gone (another process removed it between two steps); a lookup checks each
+ * session it finds against its own entry and drops the stale names.
+ */
 public final class SessionIndex {
     private SessionIndex() {}
+
+    static final String SESSION = "ssf-session";
+    static final String PERSON = "ssf-person";
+    static final String EMAIL = "ssf-email";
+    static final String SID = "ssf-sid";
+    private static final int CAS_ROUNDS = 1000;
 
     public static final class Tracked {
         public final String localId;
@@ -29,59 +61,326 @@ public final class SessionIndex {
             this.idpSession = idpSession;
             this.expiresAt = expiresAt;
         }
+
+        /** The local session id (often a cookie) and the provider session are not printed. */
+        @Override
+        public String toString() {
+            return "Tracked[localId=<redacted>, person=" + person + ", idpSession=" + (idpSession == null ? null : "<redacted>")
+                    + ", expiresAt=" + expiresAt + "]";
+        }
     }
 
     public static Tracked fromPerson(String localId, Subject.Person person, Long expiresAt) {
         return new Tracked(localId, person == null ? null : person.sub, person == null ? null : person.email, person == null ? null : person.sid, expiresAt);
     }
 
-    public static final class Memory {
-        private final Map<String, Tracked> sessions = new LinkedHashMap<>();
-        private final int max;
+    /** The receiver's default lifetimes: no idle timeout, the 30-day absolute lifetime. */
+    static CacheLifetimes indexLifetimes() {
+        return new CacheLifetimes(0, CacheLifetimes.DEFAULT_ABSOLUTE_SEC);
+    }
 
-        public Memory() { this(100_000); }
-        public Memory(int max) { this.max = max; }
+    /**
+     * The session index over a store. With no key provider the values are
+     * plain JSON (the slots are still SHA-256 hashes), and the index logs one
+     * warning naming the option to set.
+     *
+     * <p>Lifetimes: an entry ends at its own {@code expiresAt} as before, and
+     * at the absolute lifetime (30 days by default). The idle timeout is off
+     * unless given: an index entry is read only when a Shared Signals event
+     * arrives, so timing it out while the application's session lives on
+     * would only stop revocation from reaching that session. An application
+     * that turns it on calls {@link #touch} on each request.
+     */
+    public static class Index {
+        private final SessionStore store;
+        private final CacheKeyProvider keys;
+        private final CacheLifetimes lifetimes;
+        private volatile LongSupplier clock = System::currentTimeMillis;
 
-        public synchronized Tracked get(String localId) { return sessions.get(localId); }
+        /** The default: an in-memory store sealed under a random key of this process. */
+        public Index() {
+            this(new SessionStore.Memory(), CacheKeyProvider.random(), indexLifetimes());
+        }
 
-        public synchronized List<Tracked> snapshot() { return new ArrayList<>(sessions.values()); }
+        /**
+         * An index over an application's store. Give the same key provider
+         * ({@link CacheKeyProvider#of}) to every process that shares the
+         * store; null leaves the values in plain JSON and logs one warning.
+         */
+        public Index(SessionStore store, CacheKeyProvider keys) {
+            this(store, keys, indexLifetimes());
+        }
 
-        public synchronized void add(Tracked session) {
-            if (sessions.size() >= max && !sessions.containsKey(session.localId)) {
-                long now = System.currentTimeMillis();
-                sessions.entrySet().removeIf(entry -> entry.getValue().expiresAt != null && entry.getValue().expiresAt <= now);
-                while (sessions.size() >= max) {
-                    String oldest = sessions.keySet().stream().findFirst().orElse(null);
-                    if (oldest == null) break;
-                    sessions.remove(oldest);
-                }
+        public Index(SessionStore store, CacheKeyProvider keys, CacheLifetimes lifetimes) {
+            this.store = Objects.requireNonNull(store, "store");
+            this.keys = keys;
+            this.lifetimes = lifetimes == null ? indexLifetimes() : lifetimes;
+            if (keys == null) {
+                System.getLogger(SessionIndex.class.getName()).log(System.Logger.Level.WARNING,
+                        "The Shared Signals session index's store has no CacheKeyProvider, so its entries are kept in plain JSON."
+                                + " Pass one to new SessionIndex.Index(store, CacheKeyProvider.of(...)) (docs/token-cache.md).");
             }
-            sessions.put(session.localId, new Tracked(
-                    session.localId, session.person,
-                    session.email == null ? null : session.email.toLowerCase(),
-                    session.idpSession, session.expiresAt));
         }
 
-        public synchronized void remove(String localId) { sessions.remove(localId); }
+        /** For tests: the clock lifetimes are measured on. */
+        void clock(LongSupplier clock) { this.clock = clock; }
 
-        public synchronized List<String> byPerson(String person) { return find(session -> person.equals(session.person)); }
-        public synchronized List<String> byEmail(String email) {
-            String wanted = email.toLowerCase();
-            return find(session -> wanted.equals(session.email));
+        public Tracked get(String localId) {
+            Entry found = read(localId);
+            return found == null ? null : found.tracked;
         }
-        public synchronized List<String> byIdpSession(String idpSession) { return find(session -> idpSession.equals(session.idpSession)); }
 
-        private List<String> find(Predicate<Tracked> match) {
-            long now = System.currentTimeMillis();
-            List<String> out = new ArrayList<>();
-            for (Map.Entry<String, Tracked> entry : new ArrayList<>(sessions.entrySet())) {
-                if (entry.getValue().expiresAt != null && entry.getValue().expiresAt <= now) {
-                    sessions.remove(entry.getKey());
-                    continue;
-                }
-                if (match.test(entry.getValue())) out.add(entry.getKey());
+        /** Every session the store can list ({@link SessionStore#keys}); a shared store may list none. */
+        public List<Tracked> snapshot() {
+            List<Tracked> out = new ArrayList<>();
+            for (String key : store.keys("session/")) {
+                Entry found = readSlot(key.substring("session/".length()));
+                if (found != null) out.add(found.tracked);
             }
             return out;
+        }
+
+        public void add(Tracked session) {
+            long now = clock.getAsLong();
+            Tracked kept = new Tracked(session.localId, session.person,
+                    session.email == null ? null : session.email.toLowerCase(Locale.ROOT),
+                    session.idpSession, session.expiresAt);
+            String slot = slot(SESSION, session.localId);
+            String value = encode(SESSION, slot, entryJson(kept, now, now));
+            String before = null;
+            boolean written = false;
+            for (int round = 0; round < CAS_ROUNDS && !written; round++) {
+                before = store.get("session/" + slot);
+                written = store.compareAndSet("session/" + slot, before, value);
+            }
+            if (!written) throw new IllegalStateException("the session index could not add a session; too many concurrent writers");
+            Entry replaced = before == null ? null : decodeEntry(slot, before);
+            if (replaced != null) unlist(replaced.tracked, kept);
+            list(PERSON, kept.person, kept.localId);
+            list(EMAIL, kept.email, kept.localId);
+            list(SID, kept.idpSession, kept.localId);
+        }
+
+        public void remove(String localId) {
+            String slot = slot(SESSION, localId);
+            for (int round = 0; round < CAS_ROUNDS; round++) {
+                String before = store.get("session/" + slot);
+                if (before == null) return;
+                if (!store.compareAndSet("session/" + slot, before, null)) continue;
+                Entry gone = decodeEntry(slot, before);
+                if (gone != null) unlist(gone.tracked, null);
+                return;
+            }
+            throw new IllegalStateException("the session index could not remove a session; too many concurrent writers");
+        }
+
+        /**
+         * Marks a session used now. With an idle timeout, an application calls
+         * this on each request; it writes at most once a minute, by
+         * compare-and-set, and does nothing for an entry that has gone.
+         */
+        public void touch(String localId) {
+            String slot = slot(SESSION, localId);
+            String raw = store.get("session/" + slot);
+            if (raw == null) return;
+            Entry found = decodeEntry(slot, raw);
+            long now = clock.getAsLong();
+            if (found == null || expired(found, now)) {
+                if (store.compareAndSet("session/" + slot, raw, null) && found != null) unlist(found.tracked, null);
+                return;
+            }
+            if (!lifetimes.due(found.lastUsedAt, now)) return;
+            store.compareAndSet("session/" + slot, raw, encode(SESSION, slot, entryJson(found.tracked, found.createdAt, now)));
+        }
+
+        public List<String> byPerson(String person) {
+            return person == null ? List.of() : find(PERSON, person, tracked -> person.equals(tracked.person));
+        }
+
+        public List<String> byEmail(String email) {
+            if (email == null) return List.of();
+            String wanted = email.toLowerCase(Locale.ROOT);
+            return find(EMAIL, wanted, tracked -> wanted.equals(tracked.email));
+        }
+
+        public List<String> byIdpSession(String idpSession) {
+            return idpSession == null ? List.of() : find(SID, idpSession, tracked -> idpSession.equals(tracked.idpSession));
+        }
+
+        private List<String> find(String namespace, String value, Predicate<Tracked> match) {
+            String slot = slot(namespace, value);
+            List<String> listed = decodeList(namespace, slot, store.get(kind(namespace) + slot));
+            List<String> out = new ArrayList<>();
+            List<String> stale = new ArrayList<>();
+            for (String localId : listed) {
+                Entry found = read(localId);
+                if (found != null && match.test(found.tracked)) out.add(localId);
+                else stale.add(localId);
+            }
+            if (!stale.isEmpty()) edit(namespace, value, ids -> ids.removeAll(stale));
+            return out;
+        }
+
+        /** The entry of a local session, or null; an expired or unreadable one is deleted. */
+        private Entry read(String localId) {
+            return readSlot(slot(SESSION, localId));
+        }
+
+        private Entry readSlot(String slot) {
+            String raw = store.get("session/" + slot);
+            if (raw == null) return null;
+            Entry found = decodeEntry(slot, raw);
+            if (found == null || expired(found, clock.getAsLong())) {
+                if (store.compareAndSet("session/" + slot, raw, null) && found != null) unlist(found.tracked, null);
+                return null;
+            }
+            return found;
+        }
+
+        private boolean expired(Entry entry, long now) {
+            if (entry.tracked.expiresAt != null && entry.tracked.expiresAt <= now) return true;
+            return lifetimes.expired(entry.createdAt, entry.lastUsedAt, now);
+        }
+
+        /** Takes {@code old}'s names out of the lists, except those {@code kept} still has. */
+        private void unlist(Tracked old, Tracked kept) {
+            if (old.person != null && (kept == null || !old.person.equals(kept.person))) {
+                edit(PERSON, old.person, ids -> ids.remove(old.localId));
+            }
+            if (old.email != null && (kept == null || !old.email.equals(kept.email))) {
+                edit(EMAIL, old.email, ids -> ids.remove(old.localId));
+            }
+            if (old.idpSession != null && (kept == null || !old.idpSession.equals(kept.idpSession))) {
+                edit(SID, old.idpSession, ids -> ids.remove(old.localId));
+            }
+        }
+
+        private void list(String namespace, String value, String localId) {
+            if (value == null || value.isEmpty()) return;
+            edit(namespace, value, ids -> ids.add(localId));
+        }
+
+        /** A compare-and-set loop over one list; an empty list is removed. */
+        private void edit(String namespace, String value, Consumer<LinkedHashSet<String>> change) {
+            String slot = slot(namespace, value);
+            String key = kind(namespace) + slot;
+            for (int round = 0; round < CAS_ROUNDS; round++) {
+                String raw = store.get(key);
+                LinkedHashSet<String> ids = new LinkedHashSet<>(decodeList(namespace, slot, raw));
+                LinkedHashSet<String> before = new LinkedHashSet<>(ids);
+                change.accept(ids);
+                if (raw == null && ids.isEmpty()) return;
+                if (raw != null && ids.equals(before) && !ids.isEmpty()) return;
+                String next = ids.isEmpty() ? null : encode(namespace, slot, Json.dumps(new ArrayList<>(ids)));
+                if (store.compareAndSet(key, raw, next)) return;
+            }
+            throw new IllegalStateException("the session index could not update an entry; too many concurrent writers");
+        }
+
+        private String slot(String namespace, String id) {
+            return CacheSeal.slot(keys, namespace, id == null ? "" : id);
+        }
+
+        private static String kind(String namespace) {
+            return switch (namespace) {
+                case PERSON -> "person/";
+                case EMAIL -> "email/";
+                case SID -> "sid/";
+                default -> "session/";
+            };
+        }
+
+        private String encode(String namespace, String slot, String json) {
+            if (keys == null) return json;
+            byte[] plain = json.getBytes(StandardCharsets.UTF_8);
+            try {
+                return CacheSeal.seal(keys, namespace, slot, plain);
+            } finally {
+                Arrays.fill(plain, (byte) 0);
+            }
+        }
+
+        /** The JSON inside a value, or null when it does not open here. */
+        private String decode(String namespace, String slot, String raw) {
+            if (raw == null) return null;
+            if (keys == null) return raw;
+            byte[] plain = CacheSeal.open(keys, namespace, slot, raw);
+            if (plain == null) return null;
+            try {
+                return new String(plain, StandardCharsets.UTF_8);
+            } finally {
+                Arrays.fill(plain, (byte) 0);
+            }
+        }
+
+        private Entry decodeEntry(String slot, String raw) {
+            String json = decode(SESSION, slot, raw);
+            if (json == null) return null;
+            try {
+                Map<String, Object> doc = Json.map(Json.parse(json));
+                if (doc == null || !(doc.get("localId") instanceof String localId)) return null;
+                Tracked tracked = new Tracked(localId, text(doc.get("person")), text(doc.get("email")), text(doc.get("idpSession")),
+                        doc.get("expiresAt") instanceof Number number ? number.longValue() : null);
+                long created = doc.get("createdAt") instanceof Number number ? number.longValue() : 0L;
+                long used = doc.get("lastUsedAt") instanceof Number number ? number.longValue() : created;
+                return new Entry(tracked, created, used);
+            } catch (RuntimeException err) {
+                // Not an entry of this index: treated as absent and deleted.
+                Caught.warn(err);
+                return null;
+            }
+        }
+
+        private List<String> decodeList(String namespace, String slot, String raw) {
+            // A value that does not open (a legacy entry, another key) is an
+            // empty list, and the next edit replaces it.
+            String json = decode(namespace, slot, raw);
+            if (json == null) return List.of();
+            try {
+                List<Object> items = Json.list(Json.parse(json));
+                List<String> out = new ArrayList<>();
+                if (items != null) for (Object item : items) if (item instanceof String id) out.add(id);
+                return out;
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+                return List.of();
+            }
+        }
+
+        private static String entryJson(Tracked tracked, long createdAt, long lastUsedAt) {
+            Map<String, Object> doc = new LinkedHashMap<>();
+            doc.put("localId", tracked.localId);
+            if (tracked.person != null) doc.put("person", tracked.person);
+            if (tracked.email != null) doc.put("email", tracked.email);
+            if (tracked.idpSession != null) doc.put("idpSession", tracked.idpSession);
+            if (tracked.expiresAt != null) doc.put("expiresAt", tracked.expiresAt);
+            doc.put("createdAt", createdAt);
+            doc.put("lastUsedAt", lastUsedAt);
+            return Json.dumps(doc);
+        }
+
+        private static String text(Object value) {
+            return value instanceof String text ? text : null;
+        }
+
+        @Override
+        public String toString() {
+            return "SessionIndex.Index[store=" + store.getClass().getSimpleName() + ", sealed=" + (keys != null) + ", " + lifetimes + "]";
+        }
+    }
+
+    private record Entry(Tracked tracked, long createdAt, long lastUsedAt) {}
+
+    /**
+     * The index a receiver builds by default: an in-memory store bounded at
+     * {@code max} keys of each kind, sealed under a random key held only in
+     * this process.
+     */
+    public static final class Memory extends Index {
+        public Memory() { this(100_000); }
+
+        public Memory(int max) {
+            super(new SessionStore.Memory(max), CacheKeyProvider.random(), indexLifetimes());
         }
     }
 }

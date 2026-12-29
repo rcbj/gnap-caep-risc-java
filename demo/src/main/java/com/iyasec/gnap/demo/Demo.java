@@ -902,6 +902,8 @@ public final class Demo {
                 }
             });
             created.on("*", Demo::rememberEvent);
+            // The same events also forget this client's sign-ins in progress for that person.
+            client.attach(created);
             created.setAddSubjects(client.config().addSubjects);
             created.usePep(client.pep());
             try {

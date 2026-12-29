@@ -41,9 +41,16 @@ public final class Events {
     public static final List<String> DEFAULT_EVENTS_REQUESTED = List.of(
             SESSION_REVOKED, CREDENTIAL_CHANGE, ASSURANCE_LEVEL_CHANGE, TOKEN_CLAIMS_CHANGE,
             ACCOUNT_DISABLED, ACCOUNT_ENABLED, ACCOUNT_PURGED, CREDENTIAL_COMPROMISE,
-            SESSIONS_REVOKED, ACCOUNT_CREDENTIAL_CHANGE_REQUIRED);
+            SESSIONS_REVOKED, ACCOUNT_CREDENTIAL_CHANGE_REQUIRED, IDENTIFIER_CHANGED);
+    /**
+     * The events that end the sessions they name (docs/token-cache.md): the
+     * receiver calls {@code onEndSessions} and removes them from its session
+     * index. A credential or claims change ends the session too, so the next
+     * request signs in again and gets a grant that reflects the change.
+     */
     public static final List<String> DEFAULT_ENDING = List.of(
-            SESSION_REVOKED, ACCOUNT_DISABLED, ACCOUNT_PURGED, CREDENTIAL_COMPROMISE, SESSIONS_REVOKED);
+            SESSION_REVOKED, ACCOUNT_DISABLED, ACCOUNT_PURGED, CREDENTIAL_COMPROMISE, SESSIONS_REVOKED,
+            CREDENTIAL_CHANGE, TOKEN_CLAIMS_CHANGE, IDENTIFIER_CHANGED);
 
     private Events() {}
 

@@ -61,6 +61,11 @@ final class ConcurrencyStub implements AutoCloseable {
     volatile long removeSubjectDelayMs;
     volatile boolean idTokens;
     volatile boolean subjectEndpoints = true;
+    /** Issue access tokens with a manage URI {@code /manage/n}, and answer rotations there. */
+    volatile boolean manageTokens;
+    volatile long rotateDelayMs;
+    /** Rotations per grant number. */
+    final Map<Integer, AtomicInteger> rotations = new ConcurrentHashMap<>();
 
     ConcurrencyStub() throws Exception {
         KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
@@ -132,6 +137,21 @@ final class ConcurrencyStub implements AutoCloseable {
         signature.initSign(setKey.getPrivate());
         signature.update((h + "." + p).getBytes(StandardCharsets.US_ASCII));
         return h + "." + p + "." + Json.b64url(signature.sign());
+    }
+
+    /** Queues a SET of one event type about the subject given. */
+    void queueEvent(String jti, String type, Map<String, Object> subId) throws Exception {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("iss", base);
+        payload.put("aud", "concurrency-demo");
+        payload.put("jti", jti);
+        payload.put("iat", System.currentTimeMillis() / 1000);
+        payload.put("sub_id", subId);
+        payload.put("events", Map.of(type, Map.of()));
+        String set = signSet(payload);
+        synchronized (queue) {
+            queue.put(jti, set);
+        }
     }
 
     /** Queues a session-revoked SET naming one person by iss_sub. */
@@ -219,6 +239,7 @@ final class ConcurrencyStub implements AutoCloseable {
                 token.put("value", "access-" + person + "-" + n);
                 token.put("access", List.of("orders.read"));
                 token.put("expires_in", 3600);
+                if (manageTokens) token.put("manage", Map.of("uri", base + "/manage/" + n, "access_token", Map.of("value", "manage-" + n + "-0")));
                 Map<String, Object> subject = new LinkedHashMap<>();
                 subject.put("sub_ids", List.of(Map.of("format", "iss_sub", "iss", base, "sub", person)));
                 if (idTokens) subject.put("assertions", List.of(Map.of("format", "id_token", "value", idToken(person))));
@@ -227,6 +248,18 @@ final class ConcurrencyStub implements AutoCloseable {
                 body.put("continue", Map.of("uri", base + "/grant/" + n, "access_token", Map.of("value", "cont-next-" + n)));
                 body.put("subject", subject);
                 send(exchange, 200, Json.dumps(body));
+                return;
+            }
+            if ("POST".equals(method) && path.startsWith("/manage/")) {
+                int n = Integer.parseInt(path.substring("/manage/".length()));
+                int count = rotations.computeIfAbsent(n, k -> new AtomicInteger()).incrementAndGet();
+                if (rotateDelayMs > 0) Thread.sleep(rotateDelayMs);
+                Map<String, Object> token = new LinkedHashMap<>();
+                token.put("value", "rotated-" + n + "-" + count);
+                token.put("access", List.of("orders.read"));
+                token.put("expires_in", 3600);
+                token.put("manage", Map.of("uri", base + "/manage/" + n, "access_token", Map.of("value", "manage-" + n + "-" + count)));
+                send(exchange, 200, Json.dumps(Map.of("access_token", token)));
                 return;
             }
             if ("DELETE".equals(method)) {
