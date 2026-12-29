@@ -40,9 +40,20 @@ public final class Json {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(data);
     }
 
+    /**
+     * Decodes unpadded base64url (RFC 4648 section 5, RFC 7515 section 2) strictly: only the
+     * URL-safe alphabet, no padding, no length that leaves a lone character, and the unused
+     * bits of the last character zero, so each octet string has exactly one encoding.
+     *
+     * @throws IllegalArgumentException when the text is not canonical base64url
+     */
     public static byte[] b64urlDecode(String value) {
-        int pad = (4 - value.length() % 4) % 4;
-        return Base64.getUrlDecoder().decode(value + "=".repeat(pad));
+        if (value == null || !value.matches("[A-Za-z0-9_-]*") || value.length() % 4 == 1) {
+            throw new IllegalArgumentException("the value is not base64url");
+        }
+        byte[] out = Base64.getUrlDecoder().decode(value);
+        if (!b64url(out).equals(value)) throw new IllegalArgumentException("the value is not canonical base64url");
+        return out;
     }
 
     public static String b64(byte[] data) {
