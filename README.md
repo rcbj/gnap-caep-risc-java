@@ -42,7 +42,7 @@ GnapClient.Finished done = gnap.finishRedirect(query, List.of(started.pending.id
 
 `signals: false` does not start the Shared Signals receiver, does not require transmitter metadata, and drops `ssf.read` and `ssf.manage` from the GNAP access. The resolved configuration includes `signals: false`. If those two rights were the only ones, configuration fails and asks for another right the authorization server grants. Any other value fails with `signals must be true or false`.
 
-`ssf.pollIntervalMs` is the poll interval in milliseconds. `SignalsReceiver.stop` marks the PEP's stream down and returns without waiting for the poll thread.
+`ssf.pollIntervalMs` is the poll interval in milliseconds; it must be positive, and `SignalsReceiver` refuses zero or a negative value. After a failed poll the receiver waits four intervals, at least one second and at most a minute. `SignalsReceiver.stop` marks the PEP's stream down and returns without waiting for the poll thread.
 
 ### A refused credential: `setOnUnauthorized`
 

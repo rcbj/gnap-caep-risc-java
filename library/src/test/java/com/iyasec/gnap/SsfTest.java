@@ -483,13 +483,18 @@ class SsfTest {
                 polls.incrementAndGet();
                 Throwable thrown = fault.get();
                 if (thrown instanceof Error error) throw error;
+            if (thrown != null) sneaky(thrown);
             }
             return Map.of("authorization", "GNAP app-token");
         }, interval);
     }
 
     private static void await(java.util.function.BooleanSupplier condition, String what) throws InterruptedException {
-        long deadline = System.currentTimeMillis() + 10_000;
+        await(condition, what, 10_000);
+    }
+
+    private static void await(java.util.function.BooleanSupplier condition, String what, long ms) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + ms;
         while (!condition.getAsBoolean()) {
             assertTrue(System.currentTimeMillis() < deadline, what);
             Thread.sleep(10);
@@ -517,20 +522,22 @@ class SsfTest {
             }
             return new AssertionError("injected");
         });
-        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
         try {
             receiver.start();
             failing.set(2);
             blockOnce.set(true);
-            java.util.concurrent.Future<Boolean> owner = pool.submit(receiver::pollOnce);
+            java.util.concurrent.atomic.AtomicReference<Throwable> first = new java.util.concurrent.atomic.AtomicReference<>();
+            java.util.concurrent.atomic.AtomicReference<Throwable> second = new java.util.concurrent.atomic.AtomicReference<>();
+            Thread owner = caller(receiver, first, "owner");
             assertTrue(entered.await(10, java.util.concurrent.TimeUnit.SECONDS), "the first poll is in flight");
-            java.util.concurrent.Future<Boolean> waiter = pool.submit(receiver::pollOnce);
-            Thread.sleep(300);
+            Thread waiter = caller(receiver, second, "waiter");
+            await(() -> waiter.getState() == Thread.State.WAITING, "the second caller waits on the poll in flight");
             release.countDown();
-            for (java.util.concurrent.Future<Boolean> caller : List.of(owner, waiter)) {
-                java.util.concurrent.ExecutionException err = assertThrows(java.util.concurrent.ExecutionException.class,
-                        () -> caller.get(10, java.util.concurrent.TimeUnit.SECONDS));
-                GnapError gnap = assertInstanceOfGnap(err.getCause());
+            owner.join(10_000);
+            waiter.join(10_000);
+            assertFalse(owner.isAlive() || waiter.isAlive(), "no caller hangs");
+            for (Throwable err : List.of(first.get(), second.get())) {
+                GnapError gnap = assertInstanceOfGnap(err);
                 assertEquals("ssf", gnap.code);
                 assertTrue(gnap.getCause() instanceof AssertionError, String.valueOf(gnap.getCause()));
             }
@@ -538,10 +545,80 @@ class SsfTest {
             assertFalse(receiver.pollOnce(), "a poll after the failure succeeds");
         } finally {
             release.countDown();
-            pool.shutdownNow();
             receiver.stop();
             restoreTransmitter(savedStreams, savedCreated);
         }
+    }
+
+    /** Throws a checked exception the compiler does not see, as Kotlin or a proxy can. */
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> void sneaky(Throwable err) throws T {
+        throw (T) err;
+    }
+
+    /** Starts a thread that calls pollOnce and keeps what it threw. */
+    private static Thread caller(SignalsReceiver receiver, java.util.concurrent.atomic.AtomicReference<Throwable> thrown, String name) {
+        Thread thread = new Thread(() -> {
+            try {
+                receiver.pollOnce();
+            } catch (Throwable err) {
+                thrown.set(err);
+            }
+        }, name);
+        thread.start();
+        return thread;
+    }
+
+    @Test
+    void aCheckedExceptionThrownSneakilyReachesTheWaiters() throws Exception {
+        List<Map<String, Object>> savedStreams = new ArrayList<>(streams);
+        int savedCreated = created;
+        java.util.concurrent.atomic.AtomicInteger polls = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicBoolean fail = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        SignalsReceiver receiver = injecting(60_000L, polls, () -> {
+            if (!fail.getAndSet(false)) return null;
+            entered.countDown();
+            try {
+                release.await(10, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException err) {
+                Thread.currentThread().interrupt();
+            }
+            return new java.io.IOException("injected");
+        });
+        try {
+            receiver.start();
+            fail.set(true);
+            java.util.concurrent.atomic.AtomicReference<Throwable> first = new java.util.concurrent.atomic.AtomicReference<>();
+            java.util.concurrent.atomic.AtomicReference<Throwable> second = new java.util.concurrent.atomic.AtomicReference<>();
+            Thread owner = caller(receiver, first, "owner");
+            assertTrue(entered.await(10, java.util.concurrent.TimeUnit.SECONDS), "the poll is in flight");
+            Thread waiter = caller(receiver, second, "waiter");
+            await(() -> waiter.getState() == Thread.State.WAITING, "the second caller waits on the poll in flight");
+            release.countDown();
+            owner.join(10_000);
+            waiter.join(10_000);
+            assertFalse(owner.isAlive() || waiter.isAlive(), "no caller hangs");
+            for (Throwable err : List.of(first.get(), second.get())) {
+                GnapError gnap = assertInstanceOfGnap(err);
+                assertTrue(gnap.getCause() instanceof java.io.IOException, String.valueOf(gnap.getCause()));
+            }
+        } finally {
+            release.countDown();
+            receiver.stop();
+            restoreTransmitter(savedStreams, savedCreated);
+        }
+    }
+
+    @Test
+    void aPollIntervalThatIsNotPositiveIsRefused() {
+        for (long interval : new long[] {0L, -1L, Long.MIN_VALUE}) {
+            GnapError err = assertThrows(GnapError.class, () -> new SignalsReceiver(base, (ids, event) -> { }, null, null, interval));
+            assertEquals("config", err.code);
+        }
+        new SignalsReceiver(base, (ids, event) -> { }, null, null, null);
+        new SignalsReceiver(base, (ids, event) -> { }, null, null, 1L);
     }
 
     private static GnapError assertInstanceOfGnap(Throwable err) {
@@ -559,7 +636,8 @@ class SsfTest {
                 failing.getAndUpdate(n -> Math.max(0, n - 1)) > 0 ? new AssertionError("injected") : null);
         try {
             receiver.start();
-            await(() -> failing.get() == 0 && polls.get() >= 6, "the loop polled again after three failed polls");
+            // Each failed poll backs off at least SignalsReceiver.MIN_BACKOFF_MS.
+            await(() -> failing.get() == 0 && polls.get() >= 6, "the loop polled again after three failed polls", 30_000);
         } finally {
             receiver.stop();
             restoreTransmitter(savedStreams, savedCreated);

@@ -88,6 +88,8 @@ public final class SignalsReceiver {
     private final Map<String, Object> errs = new LinkedHashMap<>();
     private final Object gate = new Object();
     private CompletableFuture<Boolean> inflight;
+    /** The shortest wait after a failed poll. */
+    static final long MIN_BACKOFF_MS = 1_000;
     /** How long {@link #stop} waits for a poll in flight. */
     static final long STOP_WAIT_MS = 30_000;
     /** Orders a poll's report to the PEP against {@link #stop}'s. */
@@ -108,6 +110,9 @@ public final class SignalsReceiver {
         this.eventsRequested = new ArrayList<>(Events.DEFAULT_EVENTS_REQUESTED);
         this.endOn = new ArrayList<>(Events.DEFAULT_ENDING);
         this.description = null;
+        if (pollIntervalMs != null && pollIntervalMs <= 0) {
+            throw new GnapError("config", "pollIntervalMs must be a positive number of milliseconds, not " + pollIntervalMs);
+        }
         this.pollIntervalMs = pollIntervalMs == null ? 5000 : pollIntervalMs;
         this.maxEvents = 50;
         this.onEnd = onEnd;
@@ -289,6 +294,8 @@ public final class SignalsReceiver {
             if (err instanceof VirtualMachineError vm) throw vm;
             throw wrapped;
         } finally {
+            // However the poll ended, no waiter is left without an answer.
+            if (!future.isDone()) future.completeExceptionally(new GnapError("ssf", "the poll ended without a result"));
             synchronized (gate) {
                 if (inflight == future) inflight = null;
             }
@@ -339,7 +346,8 @@ public final class SignalsReceiver {
             Caught.warn(err);
             // A 401 the application was told about: its new credential is tried at
             // the normal interval, not after the failure back-off.
-            delay = unauthorizedReported ? pollIntervalMs : Math.min(pollIntervalMs * 4, 60_000);
+            // The failure back-off is at least a second, whatever the interval.
+            delay = unauthorizedReported ? pollIntervalMs : Math.max(MIN_BACKOFF_MS, Math.min(pollIntervalMs * 4, 60_000));
         }
         unauthorizedReported = false;
         if (!running) return;
@@ -351,7 +359,12 @@ public final class SignalsReceiver {
                 pollThread = thread;
                 return thread;
             });
-            timer = scheduler.schedule(this::loop, delay, TimeUnit.MILLISECONDS);
+            try {
+                timer = scheduler.schedule(this::loop, delay, TimeUnit.MILLISECONDS);
+            } catch (java.util.concurrent.RejectedExecutionException err) {
+                // Only a scheduler stop() shut down: the loop has nothing left to do.
+                Caught.warn(err);
+            }
         }
     }
 
