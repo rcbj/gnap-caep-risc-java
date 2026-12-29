@@ -153,18 +153,65 @@ public final class SessionIndex {
                     session.idpSession, session.expiresAt);
             String slot = slot(SESSION, session.localId);
             String value = encode(SESSION, slot, entryJson(kept, now, now));
+            // The lists first: a session that is stored is always findable by
+            // a revocation. A list this process cannot open refuses the add,
+            // and what this add put in the other lists is taken out again.
+            String[][] names = {{PERSON, kept.person}, {EMAIL, kept.email}, {SID, kept.idpSession}};
+            List<String[]> added = new ArrayList<>();
+            try {
+                for (String[] name : names) {
+                    if (name[1] == null || name[1].isEmpty()) continue;
+                    if (edit(name[0], name[1], ids -> ids.add(kept.localId), false)) added.add(name);
+                }
+            } catch (GnapError err) {
+                Caught.warn(err);
+                rollBack(added, kept.localId);
+                throw new GnapError("cache", "the session could not be tracked now; try again", err);
+            }
             String before = null;
             boolean written = false;
             for (int round = 0; round < CAS_ROUNDS && !written; round++) {
                 before = store.get("session/" + slot);
                 written = store.compareAndSet("session/" + slot, before, value);
             }
-            if (!written) throw new IllegalStateException("the session index could not add a session; too many concurrent writers");
+            if (!written) {
+                rollBack(added, kept.localId);
+                throw new GnapError("cache", "the session could not be tracked now (too many concurrent writers); try again");
+            }
+            // Written again (a fresh envelope) now that the session exists, so a
+            // lookup that pruned the name in between, seeing no session yet,
+            // either sees this write and keeps it, or is followed by it.
+            for (String[] name : names) {
+                if (name[1] == null || name[1].isEmpty()) continue;
+                try {
+                    edit(name[0], name[1], ids -> ids.add(kept.localId), true);
+                } catch (GnapError err) {
+                    // Opened a moment ago; the name written then still stands.
+                    Caught.warn(err);
+                }
+            }
             Entry replaced = before == null ? null : decodeEntry(slot, before).entry;
-            if (replaced != null) unlist(replaced.tracked, kept);
-            list(PERSON, kept.person, kept.localId);
-            list(EMAIL, kept.email, kept.localId);
-            list(SID, kept.idpSession, kept.localId);
+            if (replaced != null) {
+                try {
+                    unlist(replaced.tracked, kept);
+                } catch (GnapError err) {
+                    // A list this process cannot open keeps the old name, and a
+                    // lookup by a process that can open it prunes it.
+                    Caught.warn(err);
+                }
+            }
+        }
+
+        /** Takes the local session out of the lists an add had put it in; best effort. */
+        private void rollBack(List<String[]> added, String localId) {
+            for (String[] name : added) {
+                try {
+                    edit(name[0], name[1], ids -> ids.remove(localId), false);
+                } catch (RuntimeException err) {
+                    // A lookup prunes a name whose session does not exist.
+                    Caught.warn(err);
+                }
+            }
         }
 
         public void remove(String localId) {
@@ -174,7 +221,14 @@ public final class SessionIndex {
                 if (before == null) return;
                 if (!store.compareAndSet("session/" + slot, before, null)) continue;
                 Entry gone = decodeEntry(slot, before).entry;
-                if (gone != null) unlist(gone.tracked, null);
+                if (gone == null) return;
+                try {
+                    unlist(gone.tracked, null);
+                } catch (GnapError err) {
+                    // The session is gone; a list this process cannot open
+                    // keeps its name until a lookup prunes it.
+                    Caught.warn(err);
+                }
                 return;
             }
             throw new IllegalStateException("the session index could not remove a session; too many concurrent writers");
@@ -226,8 +280,31 @@ public final class SessionIndex {
                 if (found != null && match.test(found.tracked)) out.add(localId);
                 else stale.add(localId);
             }
-            if (!stale.isEmpty()) edit(namespace, value, ids -> ids.removeAll(stale));
+            if (!stale.isEmpty()) {
+                try {
+                    // Each name is checked again inside the compare-and-set
+                    // loop, so a session written meanwhile keeps its name.
+                    edit(namespace, value, ids -> ids.removeIf(id -> stale.contains(id) && isStale(id, match)), false);
+                } catch (GnapError err) {
+                    Caught.warn(err);
+                }
+            }
             return out;
+        }
+
+        /**
+         * Whether a listed name has no session behind it now: none, an invalid
+         * or expired one, or one of another subject. A session sealed under a
+         * key this process lacks is not stale.
+         */
+        private boolean isStale(String localId, Predicate<Tracked> match) {
+            String slot = slot(SESSION, localId);
+            String raw = store.get("session/" + slot);
+            if (raw == null) return true;
+            Read read = decodeEntry(slot, raw);
+            if (read.status == CacheSeal.Status.MISSING_KEY) return false;
+            if (read.entry == null || expired(read.entry, clock.getAsLong())) return true;
+            return !match.test(read.entry.tracked);
         }
 
         /** The entry of a local session, or null; an expired or unreadable one is deleted. */
@@ -257,23 +334,22 @@ public final class SessionIndex {
         /** Takes {@code old}'s names out of the lists, except those {@code kept} still has. */
         private void unlist(Tracked old, Tracked kept) {
             if (old.person != null && (kept == null || !old.person.equals(kept.person))) {
-                edit(PERSON, old.person, ids -> ids.remove(old.localId));
+                edit(PERSON, old.person, ids -> ids.remove(old.localId), false);
             }
             if (old.email != null && (kept == null || !old.email.equals(kept.email))) {
-                edit(EMAIL, old.email, ids -> ids.remove(old.localId));
+                edit(EMAIL, old.email, ids -> ids.remove(old.localId), false);
             }
             if (old.idpSession != null && (kept == null || !old.idpSession.equals(kept.idpSession))) {
-                edit(SID, old.idpSession, ids -> ids.remove(old.localId));
+                edit(SID, old.idpSession, ids -> ids.remove(old.localId), false);
             }
         }
 
-        private void list(String namespace, String value, String localId) {
-            if (value == null || value.isEmpty()) return;
-            edit(namespace, value, ids -> ids.add(localId));
-        }
-
-        /** A compare-and-set loop over one list; an empty list is removed. */
-        private void edit(String namespace, String value, Consumer<LinkedHashSet<String>> change) {
+        /**
+         * A compare-and-set loop over one list; an empty list is removed.
+         * {@code force} writes it even when unchanged. Returns whether the
+         * change changed the list.
+         */
+        private boolean edit(String namespace, String value, Consumer<LinkedHashSet<String>> change, boolean force) {
             String slot = slot(namespace, value);
             String key = kind(namespace) + slot;
             for (int round = 0; round < CAS_ROUNDS; round++) {
@@ -288,10 +364,11 @@ public final class SessionIndex {
                 LinkedHashSet<String> ids = new LinkedHashSet<>(read.ids);
                 LinkedHashSet<String> before = new LinkedHashSet<>(ids);
                 change.accept(ids);
-                if (raw == null && ids.isEmpty()) return;
-                if (raw != null && ids.equals(before) && !ids.isEmpty()) return;
+                boolean changed = !ids.equals(before);
+                if (raw == null && ids.isEmpty()) return false;
+                if (raw != null && !changed && !ids.isEmpty() && !force && read.status == CacheSeal.Status.OPENED) return false;
                 String next = ids.isEmpty() ? null : encode(namespace, slot, Json.dumps(new ArrayList<>(ids)));
-                if (store.compareAndSet(key, raw, next)) return;
+                if (store.compareAndSet(key, raw, next)) return changed;
             }
             throw new IllegalStateException("the session index could not update an entry; too many concurrent writers");
         }

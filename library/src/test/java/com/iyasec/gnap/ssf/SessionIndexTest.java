@@ -119,9 +119,21 @@ class SessionIndexTest {
         assertEquals(held, store.size(), "and nothing was deleted");
         assertNotNull(first.get("s1"), "the first process still reads it");
         assertEquals(List.of("s1"), first.byPerson("ada"));
-        assertThrows(GnapError.class, () -> second.add(new SessionIndex.Tracked("s2", "ada", null, null, null)),
-                "a list sealed under a key it lacks is never rewritten");
+        // A list it cannot open refuses the add, retryably, and leaves nothing half-written:
+        // the person list for zed is written first and taken out again when the sid list refuses.
+        GnapError refused = assertThrows(GnapError.class,
+                () -> second.add(new SessionIndex.Tracked("s2", "zed", null, "sid-1", null)));
+        assertTrue(refused.getMessage().contains("try again"), refused.getMessage());
+        assertEquals(held, store.size(), "no session and no list entry was left behind");
+        assertNull(first.get("s2"));
+        assertTrue(first.byPerson("zed").isEmpty());
         assertEquals(List.of("s1"), first.byPerson("ada"));
+        assertEquals(List.of("s1"), first.byIdpSession("sid-1"));
+        // Removing a session whose lists it cannot open deletes the session and returns normally.
+        first.add(new SessionIndex.Tracked("s3", "ada", null, null, null));
+        second.remove("s3");
+        assertNull(first.get("s3"));
+        assertEquals(List.of("s1"), first.byPerson("ada"), "the stale name is pruned by a process that can open the list");
     }
 
     @Test
