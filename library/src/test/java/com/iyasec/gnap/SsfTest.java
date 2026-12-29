@@ -28,6 +28,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -52,6 +53,8 @@ class SsfTest {
     /** Set, a poll waits on it: a poll in flight. */
     static volatile java.util.concurrent.CountDownLatch pollBlock;
     static volatile java.util.concurrent.CountDownLatch pollEntered = new java.util.concurrent.CountDownLatch(0);
+    /** Set, a poll is answered with this body instead. */
+    static volatile String pollAnswer;
 
     @BeforeAll
     static void up() throws Exception {
@@ -157,6 +160,10 @@ class SsfTest {
                     } catch (InterruptedException err) {
                         Thread.currentThread().interrupt();
                     }
+                }
+                if (pollAnswer != null) {
+                    send(exchange, 200, pollAnswer);
+                    return;
                 }
                 Map<String, Object> body = Json.map(Json.parse(text.isBlank() ? "{}" : text));
                 if (body.get("ack") instanceof List<?> list) for (Object jti : list) {
@@ -493,16 +500,38 @@ class SsfTest {
 
     /** Polls the stub has answered; the headers function below counts them. */
     private static SignalsReceiver injecting(long interval, java.util.concurrent.atomic.AtomicInteger polls,
-                                             java.util.function.Supplier<Throwable> fault) {
+            java.util.function.Supplier<Throwable> fault) {
         return new SignalsReceiver(base, (ids, event) -> { }, null, request -> {
             if (String.valueOf(request.get("url")).contains("/ssf/poll/")) {
                 polls.incrementAndGet();
                 Throwable thrown = fault.get();
                 if (thrown instanceof Error error) throw error;
-            if (thrown != null) sneaky(thrown);
+                if (thrown != null) sneaky(thrown);
             }
             return Map.of("authorization", "GNAP app-token");
         }, interval);
+    }
+
+    /** An embedded PEP that wants the stream's events, so the receiver reports its stream to it. */
+    private static com.iyasec.pep.Pep pep(String name) throws Exception {
+        Path dir = Files.createTempDirectory("gnap-pep-" + name);
+        X509Gen.KeyPairPem client = X509Gen.createSelfSigned("app");
+        X509Gen.KeyPairPem pepKey = X509Gen.createSelfSigned("pep");
+        Path keyFile = dir.resolve("pep.pem");
+        Files.writeString(keyFile, pepKey.privateKeyPem);
+        Map<String, Object> pep = new LinkedHashMap<>();
+        pep.put("name", name);
+        pep.put("mode", "central");
+        pep.put("assertionKey", keyFile.toString());
+        pep.put("pdpUrl", "https://sts.example");
+        pep.put("permitCacheMs", 1000);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("grantEndpoint", "https://sts.example/realm/acme/gnap");
+        body.put("application", "shop");
+        body.put("privateKey", client.privateKeyPem);
+        body.put("keyProof", "httpsig");
+        body.put("pep", pep);
+        return Config.resolve(body, dir).pep;
     }
 
     private static void await(java.util.function.BooleanSupplier condition, String what) throws InterruptedException {
@@ -675,17 +704,113 @@ class SsfTest {
         java.util.concurrent.atomic.AtomicInteger vm = new java.util.concurrent.atomic.AtomicInteger();
         SignalsReceiver receiver = injecting(20L, polls, () ->
                 vm.getAndUpdate(n -> Math.max(0, n - 1)) > 0 ? new OutOfMemoryError("injected") : null);
+        com.iyasec.pep.Pep pep = pep("pep-vm-loop");
+        receiver.usePep(pep);
         try {
             receiver.start();
+            assertEquals(com.iyasec.pep.EventStream.REQUESTED, pep.status().eventStream);
             await(() -> polls.get() >= 2, "the loop is polling");
             vm.set(1);
-            await(() -> vm.get() == 0, "the loop met the error");
-            Thread.sleep(300);
-            int stopped = polls.get();
-            Thread.sleep(500);
-            assertEquals(stopped, polls.get(), "the loop polls no more");
-            vm.set(1);
-            assertThrows(OutOfMemoryError.class, receiver::pollOnce);
+            await(() -> !receiver.isRunning(), "the loop stopped the receiver");
+            assertEquals(0, vm.get(), "a scheduled poll met the error");
+            assertEquals(com.iyasec.pep.EventStream.DOWN, pep.status().eventStream);
+        } finally {
+            receiver.stop();
+            restoreTransmitter(savedStreams, savedCreated);
+            saved.restore();
+        }
+    }
+
+    @Test
+    void aVirtualMachineErrorInAPollIsRethrownToTheCallerAndEveryWaiter() throws Exception {
+        List<Map<String, Object>> savedStreams = new ArrayList<>(streams);
+        int savedCreated = created;
+        Saved saved = new Saved();
+        java.util.concurrent.atomic.AtomicInteger polls = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicBoolean fail = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        OutOfMemoryError injected = new OutOfMemoryError("injected");
+        SignalsReceiver receiver = injecting(60_000L, polls, () -> {
+            if (!fail.getAndSet(false)) return null;
+            entered.countDown();
+            try {
+                release.await(10, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException err) {
+                Thread.currentThread().interrupt();
+            }
+            return injected;
+        });
+        com.iyasec.pep.Pep pep = pep("pep-vm-poll");
+        receiver.usePep(pep);
+        try {
+            receiver.start();
+            assertTrue(receiver.isRunning());
+            fail.set(true);
+            java.util.concurrent.atomic.AtomicReference<Throwable> first = new java.util.concurrent.atomic.AtomicReference<>();
+            java.util.concurrent.atomic.AtomicReference<Throwable> second = new java.util.concurrent.atomic.AtomicReference<>();
+            Thread owner = caller(receiver, first, "owner");
+            assertTrue(entered.await(10, java.util.concurrent.TimeUnit.SECONDS), "the poll is in flight");
+            Thread waiter = caller(receiver, second, "waiter");
+            await(() -> waiter.getState() == Thread.State.WAITING, "the second caller waits on the poll in flight");
+            release.countDown();
+            owner.join(10_000);
+            waiter.join(10_000);
+            assertFalse(owner.isAlive() || waiter.isAlive(), "no caller hangs");
+            assertSame(injected, first.get(), "the caller gets the error itself");
+            assertSame(injected, second.get(), "the waiter gets the error itself");
+            assertFalse(receiver.isRunning(), "the receiver is stopped");
+            assertEquals(com.iyasec.pep.EventStream.DOWN, pep.status().eventStream);
+        } finally {
+            release.countDown();
+            receiver.stop();
+            restoreTransmitter(savedStreams, savedCreated);
+            saved.restore();
+        }
+    }
+
+    @Test
+    void aVirtualMachineErrorFromAHandlerStopsTheReceiver() throws Exception {
+        List<Map<String, Object>> savedStreams = new ArrayList<>(streams);
+        int savedCreated = created;
+        Saved saved = new Saved();
+        SignalsReceiver receiver = receiver();
+        StackOverflowError injected = new StackOverflowError("injected");
+        receiver.on(Events.ASSURANCE_LEVEL_CHANGE, event -> { throw injected; });
+        com.iyasec.pep.Pep pep = pep("pep-vm-handler");
+        receiver.usePep(pep);
+        try {
+            receiver.start();
+            String jti = deliver(Events.ASSURANCE_LEVEL_CHANGE, Map.of("format", "email", "email", "nobody@example.com"), null, pair);
+            assertSame(injected, assertThrows(StackOverflowError.class, receiver::pollOnce));
+            assertFalse(receiver.isRunning());
+            assertEquals(com.iyasec.pep.EventStream.DOWN, pep.status().eventStream);
+            assertTrue(queue.containsKey(jti), "the SET is delivered again");
+        } finally {
+            receiver.stop();
+            restoreTransmitter(savedStreams, savedCreated);
+            saved.restore();
+        }
+    }
+
+    @Test
+    void acknowledgementsGoWithTheNextPollWhenAPollIsNotDelivered() throws Exception {
+        List<Map<String, Object>> savedStreams = new ArrayList<>(streams);
+        int savedCreated = created;
+        Saved saved = new Saved();
+        java.util.concurrent.atomic.AtomicInteger polls = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicBoolean fail = new java.util.concurrent.atomic.AtomicBoolean();
+        SignalsReceiver receiver = injecting(60_000L, polls, () -> fail.getAndSet(false) ? new AssertionError("injected") : null);
+        try {
+            receiver.start();
+            String jti = deliver(Events.CREDENTIAL_CHANGE, Map.of("format", "email", "email", "nobody@example.com"), null, pair);
+            receiver.pollOnce();
+            assertFalse(acked.contains(jti));
+            fail.set(true);
+            assertThrows(GnapError.class, receiver::pollOnce);
+            assertFalse(acked.contains(jti), "the failed poll sent nothing");
+            receiver.pollOnce();
+            assertTrue(acked.contains(jti), "the acknowledgement went with the next poll");
         } finally {
             receiver.stop();
             restoreTransmitter(savedStreams, savedCreated);
@@ -722,6 +847,26 @@ class SsfTest {
             receiver.pollOnce();
             assertTrue(acked.contains(again));
         } finally {
+            receiver.stop();
+            restoreTransmitter(savedStreams, savedCreated);
+            saved.restore();
+        }
+    }
+
+    @Test
+    void aDeeplyNestedTransmitterAnswerIsRefused() throws Exception {
+        List<Map<String, Object>> savedStreams = new ArrayList<>(streams);
+        int savedCreated = created;
+        Saved saved = new Saved();
+        SignalsReceiver receiver = receiver();
+        try {
+            receiver.start();
+            pollAnswer = "{\"sets\":" + "[".repeat(50_000);
+            assertFalse(receiver.pollOnce(), "the answer is not read as JSON");
+            pollAnswer = null;
+            assertFalse(receiver.pollOnce());
+        } finally {
+            pollAnswer = null;
             receiver.stop();
             restoreTransmitter(savedStreams, savedCreated);
             saved.restore();

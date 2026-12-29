@@ -52,6 +52,8 @@ class ClientTest {
     static boolean bearer;
     static boolean tooFast;
     static boolean tooFastSent;
+    /** Set, the grant endpoint answers a POST with this body. */
+    static volatile String grantAnswer;
     static String aud = "instance-1";
     static String sub = "user-1";
     static String issSub;
@@ -252,6 +254,19 @@ class ClientTest {
         assertNull(gnap.instanceId());
     }
 
+    @Test
+    void aDeeplyNestedGrantResponseIsRefused() {
+        reset();
+        GnapClient gnap = client("httpsig");
+        grantAnswer = "{\"a\":" + "[".repeat(50_000);
+        try {
+            GnapError err = assertThrows(GnapError.class, gnap::requestGrant);
+            assertEquals("protocol", err.code);
+        } finally {
+            grantAnswer = null;
+        }
+    }
+
     private static void reset() {
         foreign = false;
         bearer = false;
@@ -324,6 +339,10 @@ class ClientTest {
             call.put("detached", headers.getOrDefault("detached-jws", ""));
             call.put("cert", cert);
             seen.add(call);
+            if (grantAnswer != null && "POST".equals(method) && "/gnap".equals(path)) {
+                send(exchange, 200, grantAnswer);
+                return;
+            }
             if ("OPTIONS".equals(method) && "/gnap".equals(path)) {
                 send(exchange, 200, Json.dumps(Map.of(
                         "grant_request_endpoint", base + "/gnap",

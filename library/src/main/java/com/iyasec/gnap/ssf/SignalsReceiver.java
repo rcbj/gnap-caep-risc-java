@@ -47,8 +47,9 @@ import java.util.regex.Pattern;
  * <p>Failures: a poll that fails in any way reports the PEP's stream down and reaches
  * every caller waiting on that poll as an error (a {@link GnapError}, the failure its
  * cause); the poll loop logs it, backs off and polls again. Only a
- * {@link VirtualMachineError} stops the loop: the receiver is marked stopped, the
- * PEP's stream reported down, and the error rethrown. A handler, {@code onEndSessions}
+ * {@link VirtualMachineError} stops the loop: the receiver is marked stopped
+ * ({@link #isRunning} false), the PEP's stream reported down, and the error itself
+ * rethrown to the caller and every waiter. A handler, {@code onEndSessions}
  * or {@code onUnauthorized} that throws is logged and the SET is still acknowledged;
  * a {@link VirtualMachineError} from one fails the poll, and the SET is delivered again.
  */
@@ -284,14 +285,20 @@ public final class SignalsReceiver {
             Caught.error(err);
             future.completeExceptionally(err);
             throw err;
+        } catch (VirtualMachineError err) {
+            // The receiver stops first, the PEP hears the stream is down, and every waiter
+            // gets this error itself; only then is it logged.
+            halt();
+            future.completeExceptionally(err);
+            Caught.error(err);
+            throw err;
         } catch (Throwable err) {
             // Anything else a poll throws reaches every waiter as an error, and the stream is
-            // reported down; a VirtualMachineError is rethrown as it is.
+            // reported down.
             notePep(EventStream.DOWN);
             Caught.error(err);
             GnapError wrapped = new GnapError("ssf", "the poll failed: " + err, err);
             future.completeExceptionally(wrapped);
-            if (err instanceof VirtualMachineError vm) throw vm;
             throw wrapped;
         } finally {
             // However the poll ended, no waiter is left without an answer.
@@ -328,19 +335,28 @@ public final class SignalsReceiver {
         if (status != 200 && status != 204) throw new GnapError("ssf", "verification answered " + status);
     }
 
+    /** Marks the receiver stopped and the PEP's stream down: the first step after a VirtualMachineError. */
+    private void halt() {
+        synchronized (pepGate) {
+            running = false;
+            notePep(EventStream.DOWN);
+        }
+    }
+
+    /** @return whether the receiver is started and its poll loop has not stopped */
+    public boolean isRunning() {
+        return running;
+    }
+
     private void loop() {
         if (!running) return;
         long delay = pollIntervalMs;
         try {
             if (pollOnce()) delay = 0;
         } catch (VirtualMachineError err) {
-            // The one kind the loop does not survive: it stops, the PEP hears the stream is
-            // down, and the error goes on to the thread.
-            Caught.error(err);
-            synchronized (pepGate) {
-                running = false;
-                notePep(EventStream.DOWN);
-            }
+            // The one kind the loop does not survive: it stops (pollOnce has already marked
+            // the receiver stopped and the stream down), and the error goes on to the thread.
+            halt();
             throw err;
         } catch (Throwable err) {
             Caught.warn(err);
@@ -379,7 +395,15 @@ public final class SignalsReceiver {
         body.put("returnImmediately", true);
         if (!sentAck.isEmpty()) body.put("ack", sentAck);
         if (!sentErrs.isEmpty()) body.put("setErrs", sentErrs);
-        Reply reply = call("POST", url, body);
+        Reply reply;
+        try {
+            reply = call("POST", url, body);
+        } catch (Throwable err) {
+            // Not delivered: the acknowledgements and errors go with the next poll.
+            ack.addAll(0, sentAck);
+            errs.putAll(sentErrs);
+            throw err;
+        }
         if (reply.status == 401 && onUnauthorized != null) unauthorizedReported = true;
         if (reply.status != 200) {
             ack.addAll(0, sentAck);
