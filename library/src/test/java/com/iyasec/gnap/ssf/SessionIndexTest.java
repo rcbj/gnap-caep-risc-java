@@ -425,13 +425,15 @@ class SessionIndexTest {
 
     @Test
     void theReceiversDefaultIndexHasNoIdleTimeout() {
-        AtomicLong now = new AtomicLong(0);
+        // A creation time of 0 would be an unknown one, which is not measured.
+        long start = 1_000;
+        AtomicLong now = new AtomicLong(start);
         SessionIndex.Memory index = new SessionIndex.Memory();
         index.clock(now::get);
         index.add(new SessionIndex.Tracked("s1", "ada", null, null, null));
-        now.set(29L * 86_400_000);
+        now.set(start + 29L * 86_400_000);
         assertNotNull(index.get("s1"));
-        now.set(30L * 86_400_000);
+        now.set(start + 30L * 86_400_000);
         assertNull(index.get("s1"));
         index.add(new SessionIndex.Tracked("s2", "ada", null, null, now.get() + 5));
         now.addAndGet(5);
