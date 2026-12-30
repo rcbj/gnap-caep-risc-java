@@ -71,8 +71,15 @@ public final class SessionIndex {
         }
     }
 
+    /**
+     * A person's session, indexed by person identifier, provider session and
+     * email. An email is matched only when verified
+     * ({@link Subject.Person#emailVerified}), so an unverified one is not
+     * indexed.
+     */
     public static Tracked fromPerson(String localId, Subject.Person person, Long expiresAt) {
-        return new Tracked(localId, person == null ? null : person.sub, person == null ? null : person.email, person == null ? null : person.sid, expiresAt);
+        String email = person != null && person.emailVerified() ? person.email : null;
+        return new Tracked(localId, person == null ? null : person.sub, email, person == null ? null : person.sid, expiresAt);
     }
 
     /** The receiver's default lifetimes: no idle timeout, the 30-day absolute lifetime. */

@@ -28,6 +28,16 @@ public final class Subject {
         public final String preferredUsername;
         public final String sid;
 
+        /**
+         * Whether the email is a verified one: the claims carry
+         * {@code email_verified: true} (OpenID Connect Core 5.1).
+         *
+         * @return true only for a boolean {@code true}
+         */
+        public boolean emailVerified() {
+            return email != null && claims != null && Boolean.TRUE.equals(claims.get("email_verified"));
+        }
+
         public Person(String sub, Map<String, Object> claims, boolean assertionVerified, String iss, String uid,
                       String email, String name, String preferredUsername, String sid) {
             this.sub = sub;
