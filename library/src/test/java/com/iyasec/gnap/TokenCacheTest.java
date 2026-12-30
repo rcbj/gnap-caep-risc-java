@@ -165,12 +165,18 @@ class TokenCacheTest {
     @Test
     void lifetimesAreCheckedAtTheirBounds() {
         CacheLifetimes both = new CacheLifetimes(60, 3600);
-        assertFalse(both.expired(0, 0, 59_999));
-        assertTrue(both.expired(0, 0, 60_000));
-        assertFalse(both.expired(0, 3_000_000, 3_000_001));
-        assertTrue(both.expired(0, 3_599_000, 3_600_000));
+        long t = 1_000;
+        assertFalse(both.expired(t, t, t + 59_999));
+        assertTrue(both.expired(t, t, t + 60_000));
+        assertFalse(both.expired(t, t + 3_000_000, t + 3_000_001));
+        assertTrue(both.expired(t, t + 3_599_000, t + 3_600_000));
         CacheLifetimes off = new CacheLifetimes(0, 0);
-        assertFalse(off.expired(0, 0, Long.MAX_VALUE / 2));
+        assertFalse(off.expired(t, t, Long.MAX_VALUE / 2));
+        // A time that is not known (0 or less) is not measured: such an entry
+        // stays where a revocation can reach it.
+        assertFalse(both.expired(0, 0, Long.MAX_VALUE / 2), "unknown times");
+        assertFalse(both.expired(-5, -5, Long.MAX_VALUE / 2));
+        assertTrue(both.expired(0, t, t + 60_000), "a known last use is still measured");
         assertFalse(both.due(0, 59_999));
         assertTrue(both.due(0, 60_000));
         assertFalse(off.due(0, 120_000), "no write-back without an idle timeout");

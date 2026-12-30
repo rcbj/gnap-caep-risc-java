@@ -35,10 +35,15 @@ public final class CacheLifetimes {
         return new CacheLifetimes(DEFAULT_IDLE_SEC, DEFAULT_ABSOLUTE_SEC);
     }
 
-    /** Whether an entry made at {@code createdAt} and last used at {@code lastUsedAt} has expired at {@code now}. */
+    /**
+     * Whether an entry made at {@code createdAt} and last used at
+     * {@code lastUsedAt} has expired at {@code now}. A time of 0 or less is
+     * unknown (an entry written without it) and is not measured, so such an
+     * entry is not deleted, out of a revocation's reach, as if expired.
+     */
     public boolean expired(long createdAt, long lastUsedAt, long now) {
-        if (absoluteSec > 0 && now - createdAt >= absoluteSec * 1000) return true;
-        return idleSec > 0 && now - lastUsedAt >= idleSec * 1000;
+        if (absoluteSec > 0 && createdAt > 0 && now - createdAt >= absoluteSec * 1000) return true;
+        return idleSec > 0 && lastUsedAt > 0 && now - lastUsedAt >= idleSec * 1000;
     }
 
     /** Whether {@code lastUsedAt} is old enough to be written back. */
