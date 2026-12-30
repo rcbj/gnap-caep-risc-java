@@ -980,6 +980,45 @@ class TokenCacheTest {
         assertNotNull(receiver.sessionIndex().get("X-3"));
     }
 
+    /** An email is matched only when verified: an unverified one is neither indexed nor matched. */
+    @Test
+    void anEmailIsMatchedOnlyWhenVerified() throws Exception {
+        Subject.Person unverified = new Subject.Person("urn:uuid:eve", Map.of("email", "eve@example.com", "email_verified", false),
+                true, null, null, "eve@example.com", null, null, null);
+        Subject.Person unstated = new Subject.Person("urn:uuid:mal", Map.of("email", "eve@example.com"),
+                true, null, null, "eve@example.com", null, null, null);
+        Subject.Person verified = new Subject.Person("urn:uuid:ada", Map.of("email", "ada@example.com", "email_verified", true),
+                true, null, null, "ada@example.com", null, null, null);
+        assertFalse(unverified.emailVerified());
+        assertFalse(unstated.emailVerified());
+        assertTrue(verified.emailVerified());
+        assertNull(SessionIndex.fromPerson("E-u", unverified, null).email, "an unverified email is not indexed");
+        assertNull(SessionIndex.fromPerson("E-n", unstated, null).email);
+        assertEquals("ada@example.com", SessionIndex.fromPerson("E-v", verified, null).email);
+
+        SessionStore.Memory store = new SessionStore.Memory();
+        CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key(36)), "k1", key(37));
+        Set<String> ended = ConcurrentHashMap.newKeySet();
+        SignalsReceiver receiver = sharing(store, keys, ended);
+        receiver.track(SessionIndex.fromPerson("E-u", unverified, null));
+        receiver.track(SessionIndex.fromPerson("E-n", unstated, null));
+        receiver.track(SessionIndex.fromPerson("E-v", verified, null));
+        assertTrue(receiver.sessionIndex().byEmail("eve@example.com").isEmpty());
+        try {
+            receiver.start();
+            queueOnly("jti-eve", Events.ACCOUNT_DISABLED, Map.of("format", "email", "email", "eve@example.com"));
+            receiver.pollOnce();
+            assertTrue(ended.isEmpty(), "an unverified email matches no session");
+            queueOnly("jti-ada", Events.ACCOUNT_DISABLED, Map.of("format", "email", "email", "Ada@Example.com"));
+            receiver.pollOnce();
+        } finally {
+            receiver.stop();
+        }
+        assertEquals(Set.of("E-v"), ended, "a verified one still matches");
+        assertNotNull(receiver.sessionIndex().get("E-u"));
+        assertNotNull(receiver.sessionIndex().get("E-n"));
+    }
+
     @Test
     void anEventThatDoesNotEndASessionLeavesTheStoreAlone() throws Exception {
         SessionStore.Memory store = new SessionStore.Memory();
