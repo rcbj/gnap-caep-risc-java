@@ -516,6 +516,52 @@ class TokenCacheTest {
         assertNull(a.sessionIndex().get("A-2"));
     }
 
+    /**
+     * A SET that ends two sessions, where removing the first fails: the
+     * application hears of both before either is removed, the second is
+     * still removed, and the SET is answered with an error rather than
+     * acknowledged.
+     */
+    @Test
+    void aRemovalThatFailsPartWayLosesNoSessionAndFailsTheSetOnce() throws Exception {
+        SessionStore.Memory inner = new SessionStore.Memory();
+        java.util.concurrent.atomic.AtomicInteger deletesToFail = new java.util.concurrent.atomic.AtomicInteger();
+        SessionStore store = new SessionStore() {
+            @Override public String get(String key) { return inner.get(key); }
+            @Override public void put(String key, String value) { inner.put(key, value); }
+            @Override public void remove(String key) { inner.remove(key); }
+            @Override public List<String> keys(String prefix) { return inner.keys(prefix); }
+            @Override public boolean compareAndSet(String key, String expected, String next) {
+                if (key.startsWith("session/") && next == null && deletesToFail.getAndDecrement() > 0) {
+                    throw new IllegalStateException("the session store is down");
+                }
+                return inner.compareAndSet(key, expected, next);
+            }
+        };
+        CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key(12)), "k1", key(13));
+        List<List<String>> told = new java.util.concurrent.CopyOnWriteArrayList<>();
+        SignalsReceiver receiver = new SignalsReceiver(stub.base, (ids, event) -> told.add(List.copyOf(ids)), Map.of(), null, 60_000L);
+        receiver.setOnError(line -> { });
+        receiver.setAddSubjects(false);
+        receiver.useSessionIndex(new SessionIndex.Index(store, keys));
+        receiver.track(new SessionIndex.Tracked("T-1", "ada", null, null, null));
+        receiver.track(new SessionIndex.Tracked("T-2", "ada", null, null, null));
+        try {
+            receiver.start();
+            deletesToFail.set(1);
+            queueOnly("jti-two", Events.ACCOUNT_DISABLED, issSub("ada"));
+            receiver.pollOnce();
+        } finally {
+            receiver.stop();
+        }
+        assertEquals(List.of(List.of("T-1", "T-2")), told, "both sessions are told, once, before any removal");
+        assertNotNull(receiver.sessionIndex().get("T-1"), "the one whose removal failed is still tracked");
+        assertNull(receiver.sessionIndex().get("T-2"), "the next one was still removed");
+        java.lang.reflect.Field errs = SignalsReceiver.class.getDeclaredField("errs");
+        errs.setAccessible(true);
+        assertTrue(((Map<?, ?>) errs.get(receiver)).containsKey("jti-two"), "the SET is answered with an error");
+    }
+
     @Test
     void anEventThatDoesNotEndASessionLeavesTheStoreAlone() throws Exception {
         SessionStore.Memory store = new SessionStore.Memory();

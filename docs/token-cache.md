@@ -54,7 +54,7 @@ receiver.start();
 
 ## Revocation on Shared Signals
 
-When the application has configured and started a `SignalsReceiver`, the events in its `endOn` list end the sessions they name. The receiver calls your `onEndSessions`, removes those sessions from the session index through its store (so every process that shares the store sees it), and sends Remove Subject when the person has no session left. The default list, `Events.DEFAULT_ENDING`, is the same as in earlier versions:
+When the application has configured and started a `SignalsReceiver`, the events in its `endOn` list end the sessions they name. The receiver calls your `onEndSessions`, removes those sessions from the session index through its store (so every process that shares the store sees it), and sends Remove Subject when the person has no session left. `onEndSessions` hears of every session a SET ends before any is removed. A removal that fails does not stop the others, and a session sealed under a key this process does not have is left for the process that has it. Either way, or when `onEndSessions` throws, the SET is answered in `setErrs` rather than acknowledged, once, naming what was left. The default list, `Events.DEFAULT_ENDING`, is the same as in earlier versions:
 
 | Event | Sessions ended by default |
 |---|---|

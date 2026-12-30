@@ -466,28 +466,55 @@ public final class SignalsReceiver {
         }
         Map<String, Object> events = Json.map(payload.get("events"));
         if (events == null || events.isEmpty()) throw new GnapError("validation", "the SET carries no events");
+        // Ending is one pass that goes on past what it cannot do, and fails
+        // the SET once at the end (answered in setErrs) with what was left.
+        List<String> unfinished = new ArrayList<>();
+        RuntimeException firstFailure = null;
         for (Map.Entry<String, Object> entry : events.entrySet()) {
             Object subjectRaw = payload.get("sub_id");
             if (subjectRaw == null && entry.getValue() instanceof Map<?, ?> body) subjectRaw = body.get("subject");
             Map<String, String> subject = Events.subjectOf(subjectRaw, String.valueOf(config.get("issuer")));
-            List<String> sessions = sessionsFor(entry.getKey(), subject);
+            Found found = sessionsFor(entry.getKey(), subject);
+            List<String> sessions = found.ids;
+            if (endOn.contains(entry.getKey()) && found.namespace != null) {
+                try {
+                    int unopened = index.unopened(found.namespace, found.value);
+                    if (unopened > 0) unfinished.add(unopened + " session(s) sealed under a key this process does not have");
+                } catch (RuntimeException err) {
+                    Caught.warn(err);
+                    unfinished.add("a session list that could not be read");
+                    if (firstFailure == null) firstFailure = err;
+                }
+            }
             boolean ends = endOn.contains(entry.getKey()) && !sessions.isEmpty();
             Event event = new Event(entry.getKey(), entry.getValue() == null ? Map.of() : entry.getValue(), subject, jti, sessions, ends);
             if (ends) {
+                // onEndSessions hears of EVERY session before any is removed,
+                // so a removal that fails part-way cannot leave one ended in
+                // the index and unheard of by the application.
                 try {
                     onEnd.accept(sessions, event);
                 } catch (Exception err) {
                     Caught.error(err);
                     event.ended = false;
+                    unfinished.add("onEndSessions failed; its sessions are kept");
+                    if (firstFailure == null && err instanceof RuntimeException runtime) firstFailure = runtime;
                 }
                 if (event.ended) {
                     List<SessionIndex.Tracked> gone = new ArrayList<>();
                     SessionIndex.Index index = this.index;
                     synchronized (index) {
                         for (String localId : sessions) {
-                            SessionIndex.Tracked one = index.get(localId);
-                            if (one != null) gone.add(one);
-                            index.remove(localId);
+                            try {
+                                SessionIndex.Tracked one = index.get(localId);
+                                index.remove(localId);
+                                if (one != null) gone.add(one);
+                            } catch (RuntimeException err) {
+                                // The next one is still removed.
+                                Caught.warn(err);
+                                unfinished.add("a session that could not be removed");
+                                if (firstFailure == null) firstFailure = err;
+                            }
                         }
                     }
                     for (SessionIndex.Tracked one : gone) subjectGone(one);
@@ -502,17 +529,26 @@ public final class SignalsReceiver {
                 }
             }
         }
+        if (!unfinished.isEmpty()) {
+            throw new GnapError("cache", "the SET's sessions were not all ended here: " + String.join("; ", unfinished), firstFailure);
+        }
     }
 
-    private List<String> sessionsFor(String type, Map<String, String> subject) {
-        if (Events.VERIFICATION.equals(type) || Events.STREAM_UPDATED.equals(type)) return List.of();
+    /** The sessions a lookup found, and the name it looked them up under. */
+    private record Found(List<String> ids, String namespace, String value) {}
+
+    private Found sessionsFor(String type, Map<String, String> subject) {
+        if (Events.VERIFICATION.equals(type) || Events.STREAM_UPDATED.equals(type)) return new Found(List.of(), null, null);
         if (subject.get("idp_session") != null) {
             List<String> found = index.byIdpSession(subject.get("idp_session"));
-            if (!found.isEmpty() || Events.SESSION_REVOKED.equals(type)) return found;
+            if (!found.isEmpty() || Events.SESSION_REVOKED.equals(type)) return new Found(found, SessionIndex.SID, subject.get("idp_session"));
         }
-        if (subject.get("person") != null) return index.byPerson(subject.get("person"));
-        if (subject.get("email") != null) return index.byEmail(subject.get("email"));
-        return List.of();
+        if (subject.get("person") != null) return new Found(index.byPerson(subject.get("person")), SessionIndex.PERSON, subject.get("person"));
+        if (subject.get("email") != null) {
+            String email = subject.get("email").toLowerCase(java.util.Locale.ROOT);
+            return new Found(index.byEmail(email), SessionIndex.EMAIL, email);
+        }
+        return new Found(List.of(), null, null);
     }
 
     private Map<String, Object> discover() {

@@ -312,6 +312,26 @@ public final class SessionIndex {
             return idpSession == null ? List.of() : find(SID, idpSession, tracked -> idpSession.equals(tracked.idpSession));
         }
 
+        /**
+         * How many sessions listed under a name this process cannot open: an
+         * entry sealed under a key it lacks, or the list itself sealed so
+         * (counted as one). The receiver's ending pass leaves those to the
+         * process that holds the key, and reports them.
+         */
+        int unopened(String namespace, String value) {
+            if (value == null) return 0;
+            String slot = slot(namespace, value);
+            ListRead read = decodeList(namespace, slot, store.get(kind(namespace) + slot));
+            if (read.status == CacheSeal.Status.MISSING_KEY) return 1;
+            int count = 0;
+            for (String localId : read.ids) {
+                String sessionSlot = slot(SESSION, localId);
+                String raw = store.get("session/" + sessionSlot);
+                if (raw != null && decodeEntry(sessionSlot, raw).status == CacheSeal.Status.MISSING_KEY) count++;
+            }
+            return count;
+        }
+
         private List<String> find(String namespace, String value, Predicate<Tracked> match) {
             String slot = slot(namespace, value);
             List<String> listed = decodeList(namespace, slot, store.get(kind(namespace) + slot)).ids;
