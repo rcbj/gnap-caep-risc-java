@@ -633,7 +633,7 @@ public final class Demo {
             String flow = earlier != null && earlier.get("flow") instanceof String text && !text.isBlank() ? text : Json.b64url(random(18));
             GnapClient.GrantResult started = client.requestGrant();
             if (started.grant != null) {
-                place(exchange, client, started.grant, flow, null);
+                place(exchange, client, started.grant, flow, null, null);
                 return;
             }
             List<String> ids = new ArrayList<>();
@@ -661,8 +661,7 @@ public final class Demo {
             GnapClient client = client(config, port, publicUrl, given);
             GnapClient.Finished done = client.finishRedirect(query, ids);
             if (done.grant.subject == null) throw new GnapError("validation", "the grant has no subject");
-            String id = place(exchange, client, done.grant, flow, clear);
-            if (id != null) watch(id, done.grant, config);
+            place(exchange, client, done.grant, flow, clear, config);
         } catch (Exception err) {
             Caught.error(err);
             write(exchange, 400, page("Sign-in failed", "<h1>Sign-in failed</h1><p>" + esc(err.getMessage()) + "</p>").getBytes(StandardCharsets.UTF_8), "text/html; charset=utf-8", clear);
@@ -701,24 +700,53 @@ public final class Demo {
      * browser already had, which is ended and its grant revoked. Returns the new
      * session id, or null when this sign-in was the one discarded.
      */
-    private static String place(HttpExchange exchange, GnapClient client, GnapClient.Grant grant, String flow, String extra) throws Exception {
-        String id = Json.b64url(random(18));
+    /**
+     * Places a signed-in session and sends the browser home with its cookie.
+     * With {@code config} the session is tracked for Shared Signals BEFORE
+     * the response is written: a session that cannot be tracked is ended and
+     * the sign-in fails, so no cookie names a session a revocation cannot
+     * reach.
+     */
+    private static String place(HttpExchange exchange, GnapClient client, GnapClient.Grant grant, String flow, String extra, Path config) throws Exception {
+        Map<String, Object> opened = Json.map(unseal(cookie(exchange, SESSION_COOKIE)));
+        String prior = opened == null ? null : String.valueOf(opened.get("id"));
+        String id = admit(client, grant, flow, config, prior);
         exchange.getResponseHeaders().add("Location", "/");
         if (extra != null) exchange.getResponseHeaders().add("Set-Cookie", extra);
+        if (id != null) {
+            exchange.getResponseHeaders().add("Set-Cookie", SESSION_COOKIE + "=" + seal(Json.obj("id", id)) + "; Path=/; HttpOnly; SameSite=Lax" + secure());
+        }
+        write(exchange, 303, new byte[0], "text/plain", null);
+        return id;
+    }
+
+    /**
+     * Records a new session for a grant, tracks it (with {@code config}),
+     * and ends the browser's {@code prior} session. Null when this flow has
+     * a session already (the grant is revoked). Throws, having ended the new
+     * session and revoked its grant, when it cannot be tracked.
+     */
+    static String admit(GnapClient client, GnapClient.Grant grant, String flow, Path config, String prior) {
+        String id = Json.b64url(random(18));
         if (FLOWS.putIfAbsent(flow, id) != null) {
             revoke(client, grant);
-            write(exchange, 303, new byte[0], "text/plain", null);
             return null;
         }
-        SESSIONS.put(id, new Session(grant.subject, grant, flow));
-        Map<String, Object> opened = Json.map(unseal(cookie(exchange, SESSION_COOKIE)));
-        if (opened != null) {
-            String prior = String.valueOf(opened.get("id"));
+        Session session = new Session(grant.subject, grant, flow);
+        SESSIONS.put(id, session);
+        if (config != null) {
+            try {
+                watch(id, grant, config);
+            } catch (RuntimeException err) {
+                Caught.error(err);
+                endSession(id, session, true);
+                throw new GnapError("ssf", "the sign-in could not be tracked for Shared Signals; try again", err);
+            }
+        }
+        if (prior != null) {
             Session replaced = SESSIONS.get(prior);
             if (replaced != null && !prior.equals(id)) endSession(prior, replaced, true);
         }
-        exchange.getResponseHeaders().add("Set-Cookie", SESSION_COOKIE + "=" + seal(Json.obj("id", id)) + "; Path=/; HttpOnly; SameSite=Lax" + secure());
-        write(exchange, 303, new byte[0], "text/plain", null);
         return id;
     }
 

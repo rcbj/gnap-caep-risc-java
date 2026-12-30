@@ -353,6 +353,57 @@ class SsfTest {
         }
     }
 
+    /**
+     * A re-track that fails after it took the session it replaced out of the
+     * index leaves that person tracked nowhere: Remove Subject is still sent
+     * for them, and the failure reaches the caller.
+     */
+    @Test
+    void aFailedRetrackThatLostTheOldSessionRemovesItsSubject() throws Exception {
+        List<Map<String, Object>> savedStreams = new ArrayList<>(streams);
+        int savedCreated = created;
+        subjectEndpoints = true;
+        subjectCalls.clear();
+        streams.clear();
+        java.util.concurrent.atomic.AtomicBoolean failLists = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicBoolean stored = new java.util.concurrent.atomic.AtomicBoolean();
+        com.iyasec.gnap.ssf.SessionStore.Memory inner = new com.iyasec.gnap.ssf.SessionStore.Memory();
+        com.iyasec.gnap.ssf.SessionStore store = new com.iyasec.gnap.ssf.SessionStore() {
+            @Override public String get(String key) { return inner.get(key); }
+            @Override public void put(String key, String value) { inner.put(key, value); }
+            @Override public void remove(String key) { inner.remove(key); }
+            @Override public List<String> keys(String prefix) { return inner.keys(prefix); }
+            @Override public boolean compareAndSet(String key, String expected, String next) {
+                if (failLists.get()) {
+                    if (key.startsWith("session/")) {
+                        stored.set(next != null);
+                    } else if (stored.get()) {
+                        return false;
+                    }
+                }
+                return inner.compareAndSet(key, expected, next);
+            }
+        };
+        try {
+            SignalsReceiver receiver = receiver();
+            receiver.useSessionIndex(new SessionIndex.Index(store, CacheKeyProvider.random()));
+            receiver.track(new SessionIndex.Tracked("L-a", "urn:uuid:alice", null, null, null));
+            receiver.start();
+            assertEquals(1, subjectCalls.size());
+            failLists.set(true);
+            GnapError err = assertThrows(GnapError.class,
+                    () -> receiver.track(new SessionIndex.Tracked("L-a", "urn:uuid:bob", null, null, null)));
+            assertEquals("cache", err.code);
+            failLists.set(false);
+            assertEquals(2, subjectCalls.size());
+            assertTrue(String.valueOf(subjectCalls.get(1).get("path")).endsWith("/ssf/subjects:remove"));
+            assertTrue(String.valueOf(subjectCalls.get(1).get("body")).contains("urn:uuid:alice"));
+            receiver.stop();
+        } finally {
+            restoreTransmitter(savedStreams, savedCreated);
+        }
+    }
+
     @Test
     void aReusedStreamGainsTheEventsItLacks() throws Exception {
         List<Map<String, Object>> savedStreams = new ArrayList<>(streams);

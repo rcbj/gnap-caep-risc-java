@@ -124,6 +124,7 @@ class SessionIndexTest {
         GnapError refused = assertThrows(GnapError.class,
                 () -> second.add(new SessionIndex.Tracked("s2", "zed", null, "sid-1", null)));
         assertTrue(refused.getMessage().contains("try again"), refused.getMessage());
+        assertEquals("cache", refused.code);
         assertEquals(held, store.size(), "no session and no list entry was left behind");
         assertNull(first.get("s2"));
         assertTrue(first.byPerson("zed").isEmpty());
@@ -239,40 +240,147 @@ class SessionIndexTest {
         GnapError refused = assertThrows(GnapError.class,
                 () -> index.add(new SessionIndex.Tracked("s1", "ada", "ada@example.com", "sid-1", null)));
         assertTrue(refused.getMessage().contains("try again"), refused.getMessage());
+        assertEquals("cache", refused.code);
         assertEquals(0, store.inner.size(), "the person and email names were taken back out, and no session was stored");
     }
 
+    /**
+     * The lists are written again after the session is stored, because a
+     * lookup may have pruned a name in between. When that write fails the
+     * session might be unlisted, out of reach of any revocation: it is not
+     * kept, and the add fails retryably.
+     */
     @Test
-    void contentionAfterTheSessionIsStoredDoesNotFailTheAdd() {
+    void aSessionWhoseListsCannotBeWrittenAgainIsNotKept() {
         Hooked store = new Hooked();
         SessionIndex.Index index = new SessionIndex.Index(store, shared());
         java.util.concurrent.atomic.AtomicBoolean stored = new java.util.concurrent.atomic.AtomicBoolean();
         store.beforeCas = (key, next) -> {
             if (key.startsWith("session/")) {
-                stored.set(true);
+                stored.set(next != null);
                 return true;
             }
             return !stored.get();
         };
-        index.add(new SessionIndex.Tracked("s1", "ada", null, "sid-1", null));
+        GnapError refused = assertThrows(GnapError.class,
+                () -> index.add(new SessionIndex.Tracked("s1", "ada", null, "sid-1", null)));
+        assertTrue(refused.getMessage().contains("try again"), refused.getMessage());
+        assertEquals("cache", refused.code);
         store.beforeCas = (key, next) -> true;
-        assertNotNull(index.get("s1"));
-        assertEquals(List.of("s1"), index.byPerson("ada"));
-        assertEquals(List.of("s1"), index.byIdpSession("sid-1"));
-        // Re-tracking under another person, with every list write failing after the session write.
-        stored.set(false);
+        assertNull(index.get("s1"), "the session is not kept");
+        assertTrue(index.byPerson("ada").isEmpty());
+        assertTrue(index.byIdpSession("sid-1").isEmpty());
+        assertTrue(store.inner.keys("session/").isEmpty());
+        index.add(new SessionIndex.Tracked("s1", "ada", null, "sid-1", null));
+        assertEquals(List.of("s1"), index.byPerson("ada"), "a retry tracks it");
+    }
+
+    /**
+     * A failed add takes out only names that belong to its own session. When
+     * another writer's session of the same local id stands in the slot by the
+     * time the add gives up, the names stay for that session.
+     */
+    @Test
+    void aFailedAddLeavesTheNamesWhenAnotherSessionStandsInTheSlot() {
+        Hooked store = new Hooked();
+        SessionIndex.Index index = new SessionIndex.Index(store, shared());
+        index.add(new SessionIndex.Tracked("s1", "ada", null, null, null));
+        String sessionKey = store.inner.keys("session/").get(0);
+        String theirs = store.inner.get(sessionKey);
+        String emailList = "email/" + CacheSeal.slot(shared(), SessionIndex.EMAIL, "ada@example.com");
+        java.util.concurrent.atomic.AtomicBoolean stored = new java.util.concurrent.atomic.AtomicBoolean();
         store.beforeCas = (key, next) -> {
             if (key.startsWith("session/")) {
+                stored.set(next != null);
+                return true;
+            }
+            if (!stored.get()) return true;
+            // Another writer stores its own session of s1, then this list write fails.
+            store.inner.put(sessionKey, theirs);
+            return false;
+        };
+        GnapError refused = assertThrows(GnapError.class,
+                () -> index.add(new SessionIndex.Tracked("s1", "ada", "ada@example.com", null, null)));
+        assertEquals("cache", refused.code);
+        store.beforeCas = (key, next) -> true;
+        assertEquals(theirs, store.inner.get(sessionKey), "the other writer's session stands");
+        assertNotNull(store.inner.get(emailList), "the name this add listed is left");
+        assertEquals(List.of("s1"), index.byPerson("ada"));
+    }
+
+    /**
+     * When the delete of a session whose lists could not be written again
+     * throws, the session stays in the slot, and so do its names: a
+     * revocation naming the person or the email still finds it and ends it.
+     */
+    @Test
+    void aSessionLeftInTheSlotByAFailedAddIsStillFoundByItsNamesAndRevoked() {
+        Hooked store = new Hooked();
+        SessionIndex.Index index = new SessionIndex.Index(store, shared());
+        String emailList = "email/" + CacheSeal.slot(shared(), SessionIndex.EMAIL, "ada@example.com");
+        java.util.concurrent.atomic.AtomicBoolean stored = new java.util.concurrent.atomic.AtomicBoolean();
+        store.beforeCas = (key, next) -> {
+            if (key.startsWith("session/")) {
+                if (next == null) throw new IllegalStateException("the session store is down");
                 stored.set(true);
                 return true;
             }
-            return !stored.get();
+            return !stored.get() || key.equals(emailList);
         };
+        GnapError refused = assertThrows(GnapError.class,
+                () -> index.add(new SessionIndex.Tracked("s1", "ada", "ada@example.com", null, null)));
+        assertEquals("cache", refused.code);
+        store.beforeCas = (key, next) -> true;
+        assertNotNull(index.get("s1"), "the session is left in the slot");
+        assertNotNull(store.inner.get(emailList), "its names are kept");
+        assertEquals(List.of("s1"), index.byEmail("ada@example.com"));
+        assertEquals(List.of("s1"), index.byPerson("ada"));
+        // A revocation naming the person ends what it finds.
+        for (String id : index.byPerson("ada")) index.remove(id);
+        assertNull(index.get("s1"));
+        assertTrue(store.inner.keys("session/").isEmpty(), "the revoked session is gone");
+        assertTrue(index.byEmail("ada@example.com").isEmpty(), "and no name reaches it");
+    }
+
+    @Test
+    void aSessionSlotTooContendedToWriteLeavesNothing() {
+        Hooked store = new Hooked();
+        store.beforeCas = (key, next) -> !key.startsWith("session/");
+        SessionIndex.Index index = new SessionIndex.Index(store, shared());
+        GnapError refused = assertThrows(GnapError.class,
+                () -> index.add(new SessionIndex.Tracked("s1", "ada", "ada@example.com", "sid-1", null)));
+        assertEquals("cache", refused.code);
+        assertEquals(0, store.inner.size(), "with no session in the slot its names are taken out");
+    }
+
+    @Test
+    void anOldNameThatCannotBeRemovedDoesNotFailARetrack() {
+        Hooked store = new Hooked();
+        SessionIndex.Index index = new SessionIndex.Index(store, shared());
+        index.add(new SessionIndex.Tracked("s1", "ada", null, "sid-1", null));
+        String adaList = "person/" + CacheSeal.slot(shared(), SessionIndex.PERSON, "ada");
+        store.beforeCas = (key, next) -> !key.equals(adaList);
         index.add(new SessionIndex.Tracked("s1", "bob", null, "sid-1", null));
         store.beforeCas = (key, next) -> true;
         assertEquals("bob", index.get("s1").person);
         assertEquals(List.of("s1"), index.byPerson("bob"));
+        assertEquals(List.of("s1"), index.byIdpSession("sid-1"));
         assertTrue(index.byPerson("ada").isEmpty(), "the old name is pruned by the lookup");
+    }
+
+    @Test
+    void removeReturnsWhenAListCannotBeUpdated() {
+        Hooked store = new Hooked();
+        SessionIndex.Index index = new SessionIndex.Index(store, shared());
+        index.add(new SessionIndex.Tracked("s1", "ada", null, null, null));
+        store.beforeCas = (key, next) -> {
+            if (key.startsWith("session/")) return true;
+            throw new IllegalStateException("the list store is down");
+        };
+        index.remove("s1");
+        store.beforeCas = (key, next) -> true;
+        assertNull(index.get("s1"));
+        assertTrue(index.byPerson("ada").isEmpty());
     }
 
     @Test
@@ -283,6 +391,69 @@ class SessionIndexTest {
         assertEquals(List.of("s1"), index.byPerson("ada"));
         assertTrue(store.everything().contains("\"localId\":\"s1\""));
         assertFalse(store.everything().contains("session/s1"), "the slot is still a hash");
+    }
+
+    /**
+     * An entry written without a creation time is stamped when this index
+     * first reads it, and expires a lifetime after that; its creation time
+     * stays unknown, so a late revocation still covers it.
+     */
+    @Test
+    void anEntryWithoutACreationTimeExpiresALifetimeAfterItIsFirstSeen() {
+        AtomicLong now = new AtomicLong(1_000_000);
+        SessionStore.Memory store = new SessionStore.Memory();
+        SessionIndex.Index index = new SessionIndex.Index(store, null, new CacheLifetimes(0, 3600));
+        index.clock(now::get);
+        index.add(new SessionIndex.Tracked("s1", "ada", null, null, null));
+        String key = store.keys("session/").get(0);
+        String written = store.get(key);
+        String legacy = written.replaceAll(",?\"createdAt\":\\d+", "").replaceAll(",?\"lastUsedAt\":\\d+", "");
+        assertFalse(legacy.contains("createdAt"), legacy);
+        store.put(key, legacy);
+
+        now.set(50_000_000);
+        assertNotNull(index.get("s1"), "first seen now");
+        assertTrue(store.get(key).contains("\"firstSeenAt\":50000000"), store.get(key));
+        assertNull(index.createdAt("s1"), "its creation time stays unknown, for a late revocation");
+        assertEquals(List.of("s1"), index.byPerson("ada"));
+        now.set(50_000_000 + 3_599_999);
+        assertNotNull(index.get("s1"));
+        now.set(50_000_000 + 3_600_000);
+        assertNull(index.get("s1"), "a lifetime after it was first seen");
+        assertTrue(store.keys("session/").isEmpty());
+    }
+
+    @Test
+    void touchStampsWhenAnEntryWithoutACreationTimeWasFirstSeen() {
+        AtomicLong now = new AtomicLong(1_000_000);
+        SessionStore.Memory store = new SessionStore.Memory();
+        SessionIndex.Index index = new SessionIndex.Index(store, null, new CacheLifetimes(600, 3600));
+        index.clock(now::get);
+        index.add(new SessionIndex.Tracked("s1", "ada", null, null, null));
+        String key = store.keys("session/").get(0);
+        store.put(key, store.get(key).replaceAll(",?\"createdAt\":\\d+", "").replaceAll(",?\"lastUsedAt\":\\d+", ""));
+        now.set(7_000_000);
+        index.touch("s1");
+        assertTrue(store.get(key).contains("\"firstSeenAt\":7000000"), store.get(key));
+        assertNotNull(index.markerOf("s1"), "the marker is kept");
+    }
+
+    /** A late revocation, bounded before an entry was first seen, still removes one of unknown creation time. */
+    @Test
+    void aLateRevocationStillCoversAnEntryOfUnknownCreationTime() {
+        AtomicLong now = new AtomicLong(1_000_000);
+        SessionStore.Memory store = new SessionStore.Memory();
+        SessionIndex.Index index = new SessionIndex.Index(store, null);
+        index.clock(now::get);
+        index.add(new SessionIndex.Tracked("s1", "ada", null, null, null));
+        String key = store.keys("session/").get(0);
+        store.put(key, store.get(key).replaceAll(",?\"createdAt\":\\d+", "").replaceAll(",?\"lastUsedAt\":\\d+", ""));
+        now.set(90_000_000);
+        assertNotNull(index.get("s1"));
+        long bound = 2_000_000;
+        Long created = index.createdAt("s1");
+        assertTrue(created == null || created <= bound, "covered by a revocation bounded at " + bound);
+        assertNull(created);
     }
 
     @Test
@@ -317,13 +488,15 @@ class SessionIndexTest {
 
     @Test
     void theReceiversDefaultIndexHasNoIdleTimeout() {
-        AtomicLong now = new AtomicLong(0);
+        // A creation time of 0 would be an unknown one, which is not measured.
+        long start = 1_000;
+        AtomicLong now = new AtomicLong(start);
         SessionIndex.Memory index = new SessionIndex.Memory();
         index.clock(now::get);
         index.add(new SessionIndex.Tracked("s1", "ada", null, null, null));
-        now.set(29L * 86_400_000);
+        now.set(start + 29L * 86_400_000);
         assertNotNull(index.get("s1"));
-        now.set(30L * 86_400_000);
+        now.set(start + 30L * 86_400_000);
         assertNull(index.get("s1"));
         index.add(new SessionIndex.Tracked("s2", "ada", null, null, now.get() + 5));
         now.addAndGet(5);
