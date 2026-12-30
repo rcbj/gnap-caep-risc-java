@@ -354,8 +354,9 @@ public final class SignalsReceiver {
         try {
             if (pollOnce()) delay = 0;
         } catch (VirtualMachineError err) {
-            // The one kind the loop does not survive: it stops (pollOnce has already marked
-            // the receiver stopped and the stream down), and the error goes on to the thread.
+            // The one kind the loop does not survive. halt() marks the receiver stopped and the
+            // PEP's stream down (pollOnce has done so already for an error from a poll); the
+            // error is rethrown, which ends this scheduled task, and nothing is scheduled again.
             halt();
             throw err;
         } catch (Throwable err) {

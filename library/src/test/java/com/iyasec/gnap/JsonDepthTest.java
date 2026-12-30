@@ -33,6 +33,27 @@ class JsonDepthTest {
         assertTrue(Json.parse("{\"a\":{\"b\":[1]}}") instanceof Map<?, ?>);
     }
 
+    /** json-smart's own limit is 400 levels: just under it parses, just over it is an error. */
+    @Test
+    void theParsersDepthLimitIsAnErrorAtItsBoundary() {
+        for (int depth = 390; depth <= 399; depth++) {
+            String text = "[".repeat(depth) + "]".repeat(depth);
+            assertTrue(Json.parse(text) instanceof List<?>, "depth " + depth);
+        }
+        for (int depth = 401; depth <= 410; depth++) {
+            String text = "[".repeat(depth) + "]".repeat(depth);
+            int at = depth;
+            try {
+                Json.parse(text);
+                org.junit.jupiter.api.Assertions.fail("depth " + at + " was accepted");
+            } catch (IllegalArgumentException expected) {
+                assertTrue(expected.getMessage() != null, "depth " + at);
+            } catch (StackOverflowError err) {
+                org.junit.jupiter.api.Assertions.fail("depth " + at + " overflowed the stack");
+            }
+        }
+    }
+
     @Test
     void aDeeplyNestedSetHeaderOrPayloadIsRefused() {
         String ok = Json.b64url("{\"alg\":\"ES256\"}".getBytes(StandardCharsets.UTF_8));

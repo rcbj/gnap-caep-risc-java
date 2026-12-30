@@ -33,6 +33,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SsfTest {
+    @org.junit.jupiter.api.io.TempDir
+    Path tempDir;
+
     static KeyPair pair;
     static KeyPair other;
     static Map<String, Object> jwk;
@@ -513,8 +516,7 @@ class SsfTest {
     }
 
     /** An embedded PEP that wants the stream's events, so the receiver reports its stream to it. */
-    private static com.iyasec.pep.Pep pep(String name) throws Exception {
-        Path dir = Files.createTempDirectory("gnap-pep-" + name);
+    private static com.iyasec.pep.Pep pep(Path dir, String name) throws Exception {
         X509Gen.KeyPairPem client = X509Gen.createSelfSigned("app");
         X509Gen.KeyPairPem pepKey = X509Gen.createSelfSigned("pep");
         Path keyFile = dir.resolve("pep.pem");
@@ -704,7 +706,7 @@ class SsfTest {
         java.util.concurrent.atomic.AtomicInteger vm = new java.util.concurrent.atomic.AtomicInteger();
         SignalsReceiver receiver = injecting(20L, polls, () ->
                 vm.getAndUpdate(n -> Math.max(0, n - 1)) > 0 ? new OutOfMemoryError("injected") : null);
-        com.iyasec.pep.Pep pep = pep("pep-vm-loop");
+        com.iyasec.pep.Pep pep = pep(tempDir, "pep-vm-loop");
         receiver.usePep(pep);
         try {
             receiver.start();
@@ -716,6 +718,7 @@ class SsfTest {
             assertEquals(com.iyasec.pep.EventStream.DOWN, pep.status().eventStream);
         } finally {
             receiver.stop();
+            pep.close();
             restoreTransmitter(savedStreams, savedCreated);
             saved.restore();
         }
@@ -741,7 +744,7 @@ class SsfTest {
             }
             return injected;
         });
-        com.iyasec.pep.Pep pep = pep("pep-vm-poll");
+        com.iyasec.pep.Pep pep = pep(tempDir, "pep-vm-poll");
         receiver.usePep(pep);
         try {
             receiver.start();
@@ -764,6 +767,7 @@ class SsfTest {
         } finally {
             release.countDown();
             receiver.stop();
+            pep.close();
             restoreTransmitter(savedStreams, savedCreated);
             saved.restore();
         }
@@ -777,7 +781,7 @@ class SsfTest {
         SignalsReceiver receiver = receiver();
         StackOverflowError injected = new StackOverflowError("injected");
         receiver.on(Events.ASSURANCE_LEVEL_CHANGE, event -> { throw injected; });
-        com.iyasec.pep.Pep pep = pep("pep-vm-handler");
+        com.iyasec.pep.Pep pep = pep(tempDir, "pep-vm-handler");
         receiver.usePep(pep);
         try {
             receiver.start();
@@ -788,6 +792,7 @@ class SsfTest {
             assertTrue(queue.containsKey(jti), "the SET is delivered again");
         } finally {
             receiver.stop();
+            pep.close();
             restoreTransmitter(savedStreams, savedCreated);
             saved.restore();
         }
