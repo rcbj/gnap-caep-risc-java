@@ -152,7 +152,10 @@ public final class SessionIndex {
                     session.email == null ? null : session.email.toLowerCase(Locale.ROOT),
                     session.idpSession, session.expiresAt);
             String slot = slot(SESSION, session.localId);
-            String value = encode(SESSION, slot, entryJson(kept, now, now, 0));
+            // A sign-in's marker: written once here, kept by every later
+            // re-seal, readable without the key (SignalsReceiver's late
+            // revocations match on it), and bound into the envelope's AAD.
+            String value = encodeEntry(slot, new Entry(kept, now, now, 0, newMarker()));
             // The lists first: a session that is stored is always findable by
             // a revocation. A list this process cannot open refuses the add,
             // and what this add put in the other lists is taken out again.
@@ -295,7 +298,8 @@ public final class SessionIndex {
                 return;
             }
             if (!lifetimes.due(found.lastUsedAt, now)) return;
-            store.compareAndSet("session/" + slot, raw, encode(SESSION, slot, entryJson(found.tracked, found.createdAt, now, found.firstSeenAt)));
+            long seen = found.startedAt() > 0 ? found.firstSeenAt : now;
+            store.compareAndSet("session/" + slot, raw, encodeEntry(slot, new Entry(found.tracked, found.createdAt, now, seen, found.marker)));
         }
 
         public List<String> byPerson(String person) {
@@ -325,26 +329,6 @@ public final class SessionIndex {
         long absoluteLifetimeMs() {
             long sec = lifetimes.absoluteSec > 0 ? lifetimes.absoluteSec : CacheLifetimes.DEFAULT_ABSOLUTE_SEC;
             return sec * 1000;
-        }
-
-        /**
-         * How many sessions listed under a name this process cannot open: an
-         * entry sealed under a key it lacks, or the list itself sealed so
-         * (counted as one). The receiver's ending pass leaves those to the
-         * process that holds the key, and reports them.
-         */
-        int unopened(String namespace, String value) {
-            if (value == null) return 0;
-            String slot = slot(namespace, value);
-            ListRead read = decodeList(namespace, slot, store.get(kind(namespace) + slot));
-            if (read.status == CacheSeal.Status.MISSING_KEY) return 1;
-            int count = 0;
-            for (String localId : read.ids) {
-                String sessionSlot = slot(SESSION, localId);
-                String raw = store.get("session/" + sessionSlot);
-                if (raw != null && decodeEntry(sessionSlot, raw).status == CacheSeal.Status.MISSING_KEY) count++;
-            }
-            return count;
         }
 
         private List<String> find(String namespace, String value, Predicate<Tracked> match) {
@@ -401,9 +385,9 @@ public final class SessionIndex {
                 // Written without a creation time: stamp when it was first
                 // seen, once, so its absolute lifetime runs from here. A lost
                 // compare-and-set means another reader stamped it first.
-                found = new Entry(found.tracked, found.createdAt, found.lastUsedAt, now);
+                found = new Entry(found.tracked, found.createdAt, found.lastUsedAt, now, found.marker);
                 try {
-                    String stamped = encode(SESSION, slot, entryJson(found.tracked, found.createdAt, found.lastUsedAt, now));
+                    String stamped = encodeEntry(slot, found);
                     if (!store.compareAndSet("session/" + slot, raw, stamped)) {
                         String current = store.get("session/" + slot);
                         Read again = current == null ? null : decodeEntry(slot, current);
@@ -517,7 +501,8 @@ public final class SessionIndex {
                 long created = doc.get("createdAt") instanceof Number number ? number.longValue() : 0L;
                 long used = doc.get("lastUsedAt") instanceof Number number ? number.longValue() : created;
                 long seen = doc.get("firstSeenAt") instanceof Number number ? number.longValue() : 0L;
-                return new Read(CacheSeal.Status.OPENED, new Entry(tracked, created, used, seen));
+                String marker = doc.get("marker") instanceof String text ? text : null;
+                return new Read(CacheSeal.Status.OPENED, new Entry(tracked, created, used, seen, marker));
             } catch (RuntimeException err) {
                 // Not an entry of this index: treated as absent and deleted.
                 Caught.warn(err);
@@ -563,7 +548,84 @@ public final class SessionIndex {
 
         private static final java.security.SecureRandom REVISIONS = new java.security.SecureRandom();
 
-        private static String entryJson(Tracked tracked, long createdAt, long lastUsedAt, long firstSeenAt) {
+        private String encodeEntry(String slot, Entry entry) {
+            String json = entryJson(entry.tracked, entry.createdAt, entry.lastUsedAt, entry.firstSeenAt, entry.marker);
+            if (keys == null) return json;
+            byte[] plain = json.getBytes(StandardCharsets.UTF_8);
+            try {
+                return CacheSeal.seal(keys, SESSION, slot, plain, entry.marker);
+            } finally {
+                Arrays.fill(plain, (byte) 0);
+            }
+        }
+
+        private static String newMarker() {
+            byte[] bytes = new byte[16];
+            REVISIONS.nextBytes(bytes);
+            return Json.b64url(bytes);
+        }
+
+        /** The sign-in marker of the value in a session slot, read without any key; null if none. */
+        private String markerOfRaw(String raw) {
+            if (raw == null) return null;
+            if (keys != null) return CacheSeal.marker(raw);
+            try {
+                Map<String, Object> doc = Json.map(Json.parse(raw));
+                return doc != null && doc.get("marker") instanceof String text ? text : null;
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+                return null;
+            }
+        }
+
+        /**
+         * The sessions listed under a name that this process cannot open,
+         * each as {localId, marker} (the marker null when the entry has
+         * none); an entry {localId null, null} when the list itself is
+         * sealed under a key this process lacks.
+         */
+        List<String[]> unreadable(String namespace, String value) {
+            if (value == null) return List.of();
+            String slot = slot(namespace, value);
+            ListRead read = decodeList(namespace, slot, store.get(kind(namespace) + slot));
+            if (read.status == CacheSeal.Status.MISSING_KEY) return List.<String[]>of(new String[] {null, null});
+            List<String[]> out = new ArrayList<>();
+            for (String localId : read.ids) {
+                String sessionSlot = slot(SESSION, localId);
+                String raw = store.get("session/" + sessionSlot);
+                if (raw != null && decodeEntry(sessionSlot, raw).status == CacheSeal.Status.MISSING_KEY) {
+                    out.add(new String[] {localId, markerOfRaw(raw)});
+                }
+            }
+            return out;
+        }
+
+        /**
+         * The sign-in marker in a session's slot now, or null: written once
+         * when the session is tracked, readable without the key.
+         */
+        public String markerOf(String localId) {
+            return markerOfRaw(store.get("session/" + slot(SESSION, localId)));
+        }
+
+        /**
+         * Deletes a session only while its slot holds the sign-in
+         * {@code marker}, by compare-and-set, without opening it; a newer
+         * sign-in in the same slot is kept. Its names are left for a lookup
+         * to prune. True when that sign-in is gone afterwards.
+         */
+        boolean removeIfMarker(String localId, String marker) {
+            if (marker == null) return false;
+            String slot = slot(SESSION, localId);
+            for (int round = 0; round < CAS_ROUNDS; round++) {
+                String raw = store.get("session/" + slot);
+                if (raw == null || !marker.equals(markerOfRaw(raw))) return true;
+                if (store.compareAndSet("session/" + slot, raw, null)) return true;
+            }
+            throw new GnapError("cache", "the session index could not remove a session (too many concurrent writers); try again");
+        }
+
+        private static String entryJson(Tracked tracked, long createdAt, long lastUsedAt, long firstSeenAt, String marker) {
             Map<String, Object> doc = new LinkedHashMap<>();
             doc.put("localId", tracked.localId);
             if (tracked.person != null) doc.put("person", tracked.person);
@@ -573,6 +635,7 @@ public final class SessionIndex {
             doc.put("createdAt", createdAt);
             doc.put("lastUsedAt", lastUsedAt);
             if (firstSeenAt > 0) doc.put("firstSeenAt", firstSeenAt);
+            if (marker != null) doc.put("marker", marker);
             return Json.dumps(doc);
         }
 
@@ -592,7 +655,7 @@ public final class SessionIndex {
      * stamped once, and measures its absolute lifetime. A late revocation
      * still treats the creation time as unknown, and so covers it.
      */
-    private record Entry(Tracked tracked, long createdAt, long lastUsedAt, long firstSeenAt) {
+    private record Entry(Tracked tracked, long createdAt, long lastUsedAt, long firstSeenAt, String marker) {
         /** The time the lifetimes are measured from. */
         long startedAt() {
             return createdAt > 0 ? createdAt : firstSeenAt;

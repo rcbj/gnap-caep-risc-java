@@ -504,7 +504,7 @@ public final class SignalsReceiver {
                 // nor refused, so it is delivered again, for at most
                 // MAX_REDELIVERY_AGE_MS from its first failure.
                 Caught.warn(later);
-                FirstFailure failed = firstFailed(jti);
+                FirstFailure failed = firstFailed(jti, later.unapplied);
                 long first = failed.at();
                 // A SET issued more than the bound ago is past it too, however
                 // recently it first failed here: so one forgotten by both
@@ -519,9 +519,15 @@ public final class SignalsReceiver {
                 // its revocation is kept and retried at the polls that
                 // follow. It reaches only sessions created by the earlier of
                 // the SET's iat and its first failure here, plus the skew.
+                // Of the sessions this process cannot open, the retry removes
+                // only the sign-ins captured at the first failure.
                 for (RevocationRetries.Retry retry : later.unapplied) {
+                    List<String[]> captured = retry.captured();
+                    for (RevocationRetries.Retry atFirst : failed.unapplied()) {
+                        if (atFirst.key().equals(retry.key())) captured = atFirst.captured();
+                    }
                     retries.keep(new RevocationRetries.Retry(retry.eventType(), retry.subject(), jti, first,
-                            withSkew(Math.min(first, retry.boundMs()))));
+                            withSkew(Math.min(first, retry.boundMs())), captured));
                 }
                 report("ssf-redelivery-limit: SET " + jti + " could not be applied here for "
                         + (MAX_REDELIVERY_AGE_MS / 60_000) + " minutes and is refused; its revocation is kept and"
@@ -601,10 +607,10 @@ public final class SignalsReceiver {
             List<String> sessions = found.ids;
             Event event = new Event(type, entry.getValue() == null ? Map.of() : entry.getValue(), subject, jti, sessions, ending && !sessions.isEmpty());
             if (ending) {
-                RuntimeException ended = endSessions(found, sessions, event);
-                if (failure == null) failure = ended;
+                Ended ended = endSessions(found, sessions, event);
+                if (failure == null) failure = ended.failure();
                 if (failure != null) {
-                    unapplied.add(new RevocationRetries.Retry(type, subject, jti, clock.getAsLong(), iatMs));
+                    unapplied.add(new RevocationRetries.Retry(type, subject, jti, clock.getAsLong(), iatMs, ended.unreadable()));
                     if (firstFailure == null) firstFailure = failure;
                 }
             }
@@ -635,24 +641,41 @@ public final class SignalsReceiver {
      * {@code found}'s name has been ended here; a session sealed under a
      * key this process does not have counts as one not ended.
      */
-    private RuntimeException endSessions(Found found, List<String> sessions, Event event) {
+    private Ended endSessions(Found found, List<String> sessions, Event event) {
+        return endSessions(found, sessions, List.of(), event, true);
+    }
+
+    /** What an ending pass left: its first failure, and the sessions under its names this process could not open. */
+    private record Ended(RuntimeException failure, List<String[]> unreadable) {}
+
+    /**
+     * The ending pass. {@code byMarker} are sessions this process cannot
+     * open, each {localId, sign-in marker}, removed only while that sign-in
+     * is still the one in the slot. With {@code unreadableFails}, a session
+     * under the event's names that this process cannot open is a failure:
+     * it is not deleted, and the SET stays for redelivery, so an owner whose
+     * session cannot be read yet is found again then.
+     */
+    private Ended endSessions(Found found, List<String> sessions, List<String[]> byMarker, Event event, boolean unreadableFails) {
         RuntimeException failure = null;
         SessionIndex.Index index = this.index;
-        int unopened = 0;
+        List<String[]> unreadable = new ArrayList<>();
         for (String[] name : found.names) {
             try {
-                unopened += index.unopened(name[0], name[1]);
+                unreadable.addAll(index.unreadable(name[0], name[1]));
             } catch (RuntimeException err) {
                 Caught.warn(err);
                 if (failure == null) failure = err;
             }
         }
-        if (unopened > 0 && failure == null) {
-            failure = new GnapError("cache", unopened + " session(s) are sealed under a key this process does not have");
+        if (unreadableFails && !unreadable.isEmpty() && failure == null) {
+            failure = new GnapError("cache", unreadable.size() + " session(s) are sealed under a key this process does not have");
         }
-        if (sessions.isEmpty()) return failure;
+        List<String> told = new ArrayList<>(sessions);
+        for (String[] one : byMarker) if (!told.contains(one[0])) told.add(one[0]);
+        if (told.isEmpty()) return new Ended(failure, unreadable);
         try {
-            onEnd.accept(sessions, event);
+            onEnd.accept(told, event);
         } catch (VirtualMachineError err) {
             throw err;
         } catch (Throwable err) {
@@ -676,8 +699,16 @@ public final class SignalsReceiver {
                 }
             }
         }
+        for (String[] one : byMarker) {
+            try {
+                index.removeIfMarker(one[0], one[1]);
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+                if (failure == null) failure = err;
+            }
+        }
         for (SessionIndex.Tracked one : gone) subjectGone(one);
-        return failure;
+        return new Ended(failure, unreadable);
     }
 
     /** How long a SET that cannot be applied here is left for redelivery, from its first failure, before it is refused. */
@@ -686,17 +717,21 @@ public final class SignalsReceiver {
     public static final long REVOCATION_SKEW_MS = 60_000L;
     /** How many SETs' first failures are remembered; package-private so a test can make it small. */
     int redeliveriesRemembered = 10_000;
-    /** jti to when it first failed here; bounded, oldest first. */
-    private final LinkedHashMap<String, Long> redeliveries = new LinkedHashMap<>();
+    /** jti to when it first failed here, and what it could not apply then; bounded, oldest first. */
+    private final LinkedHashMap<String, FirstFailure> redeliveries = new LinkedHashMap<>();
     /**
      * The SETs dropped from {@link #redeliveries} to keep it bounded, with
      * when they first failed: one of them is past the bound when it comes
      * again, never given a fresh window. Bounded the same way.
      */
-    private final LinkedHashMap<String, Long> evicted = new LinkedHashMap<>();
+    private final LinkedHashMap<String, FirstFailure> evicted = new LinkedHashMap<>();
 
-    /** When a SET first failed here, and whether it is past the redelivery bound. */
-    private record FirstFailure(long at, boolean exhausted) {}
+    /**
+     * When a SET first failed here, whether it is past the redelivery bound,
+     * and the revocations it could not apply at that first failure (with
+     * the sign-ins it could not open then).
+     */
+    private record FirstFailure(long at, boolean exhausted, List<RevocationRetries.Retry> unapplied) {}
     private volatile java.util.function.LongSupplier clock = System::currentTimeMillis;
     private final RevocationRetries retries = new RevocationRetries(() -> clock.getAsLong(), this::report);
 
@@ -713,20 +748,20 @@ public final class SignalsReceiver {
      * whether it is past the bound: {@link #MAX_REDELIVERY_AGE_MS} since,
      * or dropped from the bounded map meanwhile.
      */
-    private FirstFailure firstFailed(String jti) {
+    private FirstFailure firstFailed(String jti, List<RevocationRetries.Retry> unapplied) {
         long now = clock.getAsLong();
         synchronized (redeliveries) {
-            Long dropped = evicted.get(jti);
-            if (dropped != null) return new FirstFailure(dropped, true);
-            Long first = redeliveries.putIfAbsent(jti, now);
+            FirstFailure dropped = evicted.get(jti);
+            if (dropped != null) return new FirstFailure(dropped.at(), true, dropped.unapplied());
+            FirstFailure first = redeliveries.putIfAbsent(jti, new FirstFailure(now, false, List.copyOf(unapplied)));
             while (redeliveries.size() > redeliveriesRemembered) {
-                Map.Entry<String, Long> oldest = redeliveries.entrySet().iterator().next();
+                Map.Entry<String, FirstFailure> oldest = redeliveries.entrySet().iterator().next();
                 redeliveries.remove(oldest.getKey());
                 evicted.put(oldest.getKey(), oldest.getValue());
             }
             while (evicted.size() > redeliveriesRemembered) evicted.remove(evicted.keySet().iterator().next());
-            long at = first == null ? now : first;
-            return new FirstFailure(at, now - at >= MAX_REDELIVERY_AGE_MS);
+            FirstFailure at = first == null ? new FirstFailure(now, false, List.copyOf(unapplied)) : first;
+            return new FirstFailure(at.at(), now - at.at() >= MAX_REDELIVERY_AGE_MS, at.unapplied());
         }
     }
 
@@ -779,8 +814,26 @@ public final class SignalsReceiver {
             }
             if (created == null || created <= retry.boundMs()) covered.add(localId);
         }
-        Event event = new Event(retry.eventType(), Map.of(), retry.subject(), retry.jti(), covered, !covered.isEmpty());
-        RuntimeException failure = endSessions(found, covered, event);
+        // Of the sessions this process cannot open, only the sign-ins
+        // captured at the first failure, still in their slots: a newer
+        // sign-in in the same slot, or one not captured, is kept, and is
+        // not a failure.
+        List<String[]> byMarker = new ArrayList<>();
+        for (String[] one : retry.captured()) {
+            if (one[0] == null || one[1] == null) continue;
+            String now;
+            try {
+                now = index.markerOf(one[0]);
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+                return false;
+            }
+            if (one[1].equals(now)) byMarker.add(one);
+        }
+        List<String> named = new ArrayList<>(covered);
+        for (String[] one : byMarker) if (!named.contains(one[0])) named.add(one[0]);
+        Event event = new Event(retry.eventType(), Map.of(), retry.subject(), retry.jti(), named, !named.isEmpty());
+        RuntimeException failure = endSessions(found, covered, byMarker, event, false).failure();
         if (failure != null) {
             Caught.warn(failure);
             return false;

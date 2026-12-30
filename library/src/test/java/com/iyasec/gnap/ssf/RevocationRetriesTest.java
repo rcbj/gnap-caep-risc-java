@@ -19,7 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** The receiver's bounds on what it keeps for a revocation it could not apply here. */
 class RevocationRetriesTest {
     private static RevocationRetries.Retry retry(int n, long since) {
-        return new RevocationRetries.Retry(Events.ACCOUNT_DISABLED, Map.of("person", "p-" + n), "jti-" + n, since, since);
+        return new RevocationRetries.Retry(Events.ACCOUNT_DISABLED, Map.of("person", "p-" + n), "jti-" + n, since, since, List.of());
     }
 
     @Test
@@ -152,24 +152,24 @@ class RevocationRetriesTest {
         assertEquals(10_000, receiver.redeliveriesRemembered);
         AtomicLong now = new AtomicLong(5_000);
         receiver.clock(now::get);
-        Method firstFailed = SignalsReceiver.class.getDeclaredMethod("firstFailed", String.class);
+        Method firstFailed = SignalsReceiver.class.getDeclaredMethod("firstFailed", String.class, List.class);
         firstFailed.setAccessible(true);
         Field field = SignalsReceiver.class.getDeclaredField("redeliveries");
         field.setAccessible(true);
         Map<?, ?> redeliveries = (Map<?, ?>) field.get(receiver);
-        assertEquals(5_000L, firstAt(firstFailed.invoke(receiver, "jti-0")));
+        assertEquals(5_000L, firstAt(firstFailed.invoke(receiver, "jti-0", List.of())));
         now.set(6_000);
-        Object again = firstFailed.invoke(receiver, "jti-0");
+        Object again = firstFailed.invoke(receiver, "jti-0", List.of());
         assertEquals(5_000L, firstAt(again), "a later failure keeps the first time");
         assertFalse(exhausted(again));
-        for (int n = 1; n < 10_000; n++) firstFailed.invoke(receiver, "jti-" + n);
+        for (int n = 1; n < 10_000; n++) firstFailed.invoke(receiver, "jti-" + n, List.of());
         assertEquals(10_000, redeliveries.size());
         assertTrue(redeliveries.containsKey("jti-0"));
-        firstFailed.invoke(receiver, "jti-10000");
+        firstFailed.invoke(receiver, "jti-10000", List.of());
         assertEquals(10_000, redeliveries.size(), "still at the cap");
         assertFalse(redeliveries.containsKey("jti-0"), "the oldest is dropped");
         assertTrue(redeliveries.containsKey("jti-10000"));
-        Object evicted = firstFailed.invoke(receiver, "jti-0");
+        Object evicted = firstFailed.invoke(receiver, "jti-0", List.of());
         assertTrue(exhausted(evicted), "an evicted SET is past the bound, not given a fresh window");
         assertEquals(5_000L, firstAt(evicted));
     }

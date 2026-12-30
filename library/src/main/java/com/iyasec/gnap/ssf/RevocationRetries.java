@@ -7,6 +7,7 @@ import com.iyasec.gnap.Caught;
 
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
@@ -32,12 +33,30 @@ final class RevocationRetries {
 
     /**
      * One revocation: its event type, its subject, the SET it came in, when
-     * it was first kept, and the latest creation time of a session it
-     * removes ({@code boundMs}).
+     * it was first kept, the latest creation time of a session it removes
+     * ({@code boundMs}), and the sessions this process could not open at
+     * the SET's first failure, each {localId, sign-in marker}: only those
+     * sign-ins are removed of the ones it cannot open.
      */
-    record Retry(String eventType, Map<String, String> subject, String jti, long since, long boundMs) {
+    record Retry(String eventType, Map<String, String> subject, String jti, long since, long boundMs, List<String[]> captured) {
+        Retry {
+            captured = captured == null ? List.of() : List.copyOf(captured);
+        }
+
         String key() {
             return eventType + "\n" + new java.util.TreeMap<>(subject);
+        }
+
+        /** This retry and another for the same event and subject, as one. */
+        Retry merged(Retry other) {
+            List<String[]> both = new java.util.ArrayList<>(captured);
+            for (String[] one : other.captured) {
+                boolean known = false;
+                for (String[] mine : captured) known |= java.util.Arrays.equals(mine, one);
+                if (!known) both.add(one);
+            }
+            // The later bound reaches every session the earlier one did.
+            return new Retry(eventType, subject, jti, Math.min(since, other.since), Math.max(boundMs, other.boundMs), both);
         }
     }
 
@@ -55,10 +74,7 @@ final class RevocationRetries {
     void keep(Retry retry) {
         synchronized (retries) {
             Retry before = retries.remove(retry.key());
-            // The later bound reaches every session the earlier one did.
-            Retry kept = before == null ? retry
-                    : new Retry(retry.eventType(), retry.subject(), retry.jti(),
-                            Math.min(before.since(), retry.since()), Math.max(before.boundMs(), retry.boundMs()));
+            Retry kept = before == null ? retry : retry.merged(before);
             retries.put(kept.key(), kept);
             while (retries.size() > MAX) {
                 Iterator<Retry> oldest = retries.values().iterator();
@@ -119,14 +135,8 @@ final class RevocationRetries {
     /** Sends a revocation not applied to the back; a newer one for the same event and subject, kept meanwhile, is merged with it. */
     private void putBack(Retry retry) {
         synchronized (retries) {
-            Retry newer = retries.get(retry.key());
-            if (newer == null) {
-                retries.put(retry.key(), retry);
-            } else {
-                retries.remove(retry.key());
-                retries.put(retry.key(), new Retry(newer.eventType(), newer.subject(), newer.jti(),
-                        Math.min(newer.since(), retry.since()), Math.max(newer.boundMs(), retry.boundMs())));
-            }
+            Retry newer = retries.remove(retry.key());
+            retries.put(retry.key(), newer == null ? retry : newer.merged(retry));
         }
     }
 

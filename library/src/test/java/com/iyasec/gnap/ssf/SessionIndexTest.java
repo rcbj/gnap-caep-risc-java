@@ -423,6 +423,21 @@ class SessionIndexTest {
         assertTrue(store.keys("session/").isEmpty());
     }
 
+    @Test
+    void touchStampsWhenAnEntryWithoutACreationTimeWasFirstSeen() {
+        AtomicLong now = new AtomicLong(1_000_000);
+        SessionStore.Memory store = new SessionStore.Memory();
+        SessionIndex.Index index = new SessionIndex.Index(store, null, new CacheLifetimes(600, 3600));
+        index.clock(now::get);
+        index.add(new SessionIndex.Tracked("s1", "ada", null, null, null));
+        String key = store.keys("session/").get(0);
+        store.put(key, store.get(key).replaceAll(",?\"createdAt\":\\d+", "").replaceAll(",?\"lastUsedAt\":\\d+", ""));
+        now.set(7_000_000);
+        index.touch("s1");
+        assertTrue(store.get(key).contains("\"firstSeenAt\":7000000"), store.get(key));
+        assertNotNull(index.markerOf("s1"), "the marker is kept");
+    }
+
     /** A late revocation, bounded before an entry was first seen, still removes one of unknown creation time. */
     @Test
     void aLateRevocationStillCoversAnEntryOfUnknownCreationTime() {

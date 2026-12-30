@@ -85,6 +85,20 @@ class TokenCacheTest {
     }
 
     @Test
+    void anEnvelopesMarkerIsReadableWithoutTheKeyAndCannotBeChanged() {
+        CacheKeyProvider keys = CacheKeyProvider.random();
+        byte[] plain = "{\"x\":1}".getBytes(StandardCharsets.UTF_8);
+        String sealed = CacheSeal.seal(keys, "ns", "slot-a", plain, "m-1");
+        assertEquals("m-1", CacheSeal.marker(sealed));
+        assertArrayEquals(plain, CacheSeal.open(keys, "ns", "slot-a", sealed));
+        assertEquals(CacheSeal.Status.INVALID, CacheSeal.read(keys, "ns", "slot-a", sealed.replace("\"m-1\"", "\"m-2\"")).status(), "changed");
+        String stripped = sealed.replace(",\"marker\":\"m-1\"", "");
+        assertNull(CacheSeal.marker(stripped));
+        assertEquals(CacheSeal.Status.INVALID, CacheSeal.read(keys, "ns", "slot-a", stripped).status(), "taken off");
+        assertNull(CacheSeal.marker(CacheSeal.seal(keys, "ns", "slot-a", plain)), "none by default");
+    }
+
+    @Test
     void anEnvelopeOpensOnlyInItsOwnSlotUnderItsOwnKey() {
         CacheKeyProvider keys = CacheKeyProvider.random();
         byte[] plain = "{\"secret\":\"continuation-token-1\"}".getBytes(StandardCharsets.UTF_8);
@@ -699,6 +713,87 @@ class TokenCacheTest {
             assertTrue(refused(receiver, "jti-A"), "A, evicted, is refused at its next delivery");
             assertFalse(refused(receiver, "jti-B"));
             assertEquals(1, receiver.retriesPending(), "A's revocation is kept for retry");
+        } finally {
+            receiver.stop();
+        }
+    }
+
+    /**
+     * Within the redelivery bound, a session listed under the person that
+     * this process cannot open is not deleted: the SET stays for
+     * redelivery, while the sessions it can open are ended.
+     */
+    @Test
+    void withinTheBoundASessionThisProcessCannotOpenStaysAndTheSetComesAgain() throws Exception {
+        SessionStore.Memory store = new SessionStore.Memory();
+        byte[] slots = key(27);
+        CacheKeyProvider lacking = CacheKeyProvider.of(Map.of("k1", key(28)), "k1", slots);
+        CacheKeyProvider newer = CacheKeyProvider.of(Map.of("k1", key(28), "k2", key(29)), "k2", slots);
+        CacheKeyProvider both = CacheKeyProvider.of(Map.of("k1", key(28), "k2", key(29)), "k1", slots);
+        SessionIndex.Index other = new SessionIndex.Index(store, newer);
+        other.add(new SessionIndex.Tracked("U-1", "ada", null, null, null));
+        // A process with both keys signs ada in too, and writes her list
+        // under k1 again: readable here, while U-1 is not.
+        new SessionIndex.Index(store, both).add(new SessionIndex.Tracked("U-2", "ada", null, null, null));
+        Set<String> ended = ConcurrentHashMap.newKeySet();
+        SignalsReceiver receiver = sharing(store, lacking, ended);
+        try {
+            receiver.start();
+            queueOnly("jti-unreadable", Events.ACCOUNT_DISABLED, issSub("ada"));
+            receiver.pollOnce();
+            assertEquals(Set.of("U-2"), ended, "what it can open is ended");
+            assertNotNull(other.get("U-1"), "what it cannot open is not deleted");
+            assertFalse(acknowledged(receiver, "jti-unreadable"));
+            assertFalse(refused(receiver, "jti-unreadable"), "the SET comes again");
+        } finally {
+            receiver.stop();
+        }
+    }
+
+    /**
+     * Past the bound, the retry removes the sessions this process could not
+     * open at the SET's first failure, matched by their sign-in marker: the
+     * one captured goes, and a newer sign-in in the same slot stays.
+     */
+    @Test
+    void pastTheBoundTheCapturedSignInGoesAndANewerOneInItsPlaceStays() throws Exception {
+        SessionStore.Memory store = new SessionStore.Memory();
+        byte[] slots = key(30);
+        CacheKeyProvider lacking = CacheKeyProvider.of(Map.of("k1", key(31)), "k1", slots);
+        CacheKeyProvider newer = CacheKeyProvider.of(Map.of("k1", key(31), "k2", key(32)), "k2", slots);
+        CacheKeyProvider both = CacheKeyProvider.of(Map.of("k1", key(31), "k2", key(32)), "k1", slots);
+        SessionIndex.Index other = new SessionIndex.Index(store, newer);
+        other.add(new SessionIndex.Tracked("P-1", "ada", null, null, null));
+        other.add(new SessionIndex.Tracked("P-2", "ada", null, null, null));
+        new SessionIndex.Index(store, both).add(new SessionIndex.Tracked("P-3", "ada", null, null, null));
+        String p2Before = other.markerOf("P-2");
+        assertNotNull(p2Before, "a sign-in carries its marker, readable without the key");
+        Set<String> ended = ConcurrentHashMap.newKeySet();
+        SignalsReceiver receiver = sharing(store, lacking, ended);
+        java.util.concurrent.atomic.AtomicLong ahead = new java.util.concurrent.atomic.AtomicLong();
+        java.lang.reflect.Method clock = SignalsReceiver.class.getDeclaredMethod("clock", java.util.function.LongSupplier.class);
+        clock.setAccessible(true);
+        clock.invoke(receiver, (java.util.function.LongSupplier) () -> System.currentTimeMillis() + ahead.get());
+        try {
+            receiver.start();
+            queueOnly("jti-captured", Events.ACCOUNT_DISABLED, issSub("ada"));
+            receiver.pollOnce();
+            assertEquals(Set.of("P-3"), ended);
+            assertFalse(refused(receiver, "jti-captured"), "first failure: left for redelivery");
+
+            ahead.set(SignalsReceiver.MAX_REDELIVERY_AGE_MS + 60_000);
+            receiver.pollOnce();
+            assertTrue(refused(receiver, "jti-captured"), "past the bound: refused");
+            assertEquals(1, receiver.retriesPending());
+
+            // ada signs in again in P-2's place before the retry runs.
+            other.add(new SessionIndex.Tracked("P-2", "ada", null, null, null));
+            assertNotEquals(p2Before, other.markerOf("P-2"), "a new sign-in, a new marker");
+            receiver.pollOnce();
+            assertEquals(0, receiver.retriesPending(), "the retry is applied");
+            assertNull(other.get("P-1"), "the sign-in captured at the first failure is removed");
+            assertNotNull(other.get("P-2"), "the newer sign-in in its place stays");
+            assertTrue(ended.contains("P-1"));
         } finally {
             receiver.stop();
         }
