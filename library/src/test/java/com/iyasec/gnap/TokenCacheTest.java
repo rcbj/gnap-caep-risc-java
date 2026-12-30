@@ -562,6 +562,39 @@ class TokenCacheTest {
         assertTrue(((Map<?, ?>) errs.get(receiver)).containsKey("jti-two"), "the SET is answered with an error");
     }
 
+    /**
+     * onEndSessions throwing changes nothing but the event's {@code ended}:
+     * both sessions are removed from the index, and the SET is acknowledged.
+     */
+    @Test
+    void aThrowingOnEndSessionsStillRemovesTheSessionsAndAcknowledgesTheSet() throws Exception {
+        List<List<String>> told = new java.util.concurrent.CopyOnWriteArrayList<>();
+        SignalsReceiver receiver = new SignalsReceiver(stub.base, (ids, event) -> {
+            told.add(List.copyOf(ids));
+            throw new IllegalStateException("the application failed");
+        }, Map.of(), null, 60_000L);
+        receiver.setOnError(line -> { });
+        receiver.setAddSubjects(false);
+        receiver.track(new SessionIndex.Tracked("E-1", "ada", null, null, null));
+        receiver.track(new SessionIndex.Tracked("E-2", "ada", null, null, null));
+        Field ack = SignalsReceiver.class.getDeclaredField("ack");
+        Field errs = SignalsReceiver.class.getDeclaredField("errs");
+        ack.setAccessible(true);
+        errs.setAccessible(true);
+        try {
+            receiver.start();
+            queueOnly("jti-throws", Events.ACCOUNT_DISABLED, issSub("ada"));
+            receiver.pollOnce();
+            assertEquals(List.of(List.of("E-1", "E-2")), told);
+            assertNull(receiver.sessionIndex().get("E-1"));
+            assertNull(receiver.sessionIndex().get("E-2"));
+            assertTrue(((List<?>) ack.get(receiver)).contains("jti-throws"), "the SET is acknowledged");
+            assertFalse(((Map<?, ?>) errs.get(receiver)).containsKey("jti-throws"));
+        } finally {
+            receiver.stop();
+        }
+    }
+
     @Test
     void anEventThatDoesNotEndASessionLeavesTheStoreAlone() throws Exception {
         SessionStore.Memory store = new SessionStore.Memory();

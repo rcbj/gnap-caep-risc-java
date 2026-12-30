@@ -491,16 +491,17 @@ public final class SignalsReceiver {
             if (ends) {
                 // onEndSessions hears of EVERY session before any is removed,
                 // so a removal that fails part-way cannot leave one ended in
-                // the index and unheard of by the application.
+                // the index and unheard of by the application. A throw from it
+                // is logged and changes nothing else: the sessions are still
+                // removed, and the SET is still acknowledged.
                 try {
                     onEnd.accept(sessions, event);
                 } catch (Exception err) {
                     Caught.error(err);
+                    report("ssf: onEndSessions threw for " + entry.getKey() + " (SET " + jti + " is still acknowledged): " + err);
                     event.ended = false;
-                    unfinished.add("onEndSessions failed; its sessions are kept");
-                    if (firstFailure == null && err instanceof RuntimeException runtime) firstFailure = runtime;
                 }
-                if (event.ended) {
+                {
                     List<SessionIndex.Tracked> gone = new ArrayList<>();
                     SessionIndex.Index index = this.index;
                     synchronized (index) {
