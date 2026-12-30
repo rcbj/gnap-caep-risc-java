@@ -643,6 +643,33 @@ class TokenCacheTest {
     }
 
     /**
+     * A SET issued longer ago than the redelivery bound is past it at its
+     * first failure here: refused, and its revocation kept for retry.
+     */
+    @Test
+    void aSetWithAnOldIatIsPastTheBoundAtItsFirstFailure() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger failDeletes = new java.util.concurrent.atomic.AtomicInteger(Integer.MAX_VALUE);
+        SessionStore store = failingDeletes(new SessionStore.Memory(), failDeletes);
+        CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key(23)), "k1", key(24));
+        SignalsReceiver receiver = sharing(store, keys, ConcurrentHashMap.newKeySet());
+        receiver.track(new SessionIndex.Tracked("O-1", "ada", null, null, null));
+        java.lang.reflect.Method clock = SignalsReceiver.class.getDeclaredMethod("clock", java.util.function.LongSupplier.class);
+        clock.setAccessible(true);
+        try {
+            receiver.start();
+            // The SET's iat is now on the transmitter; this receiver's clock
+            // is past the bound from it.
+            clock.invoke(receiver, (java.util.function.LongSupplier) () -> System.currentTimeMillis() + SignalsReceiver.MAX_REDELIVERY_AGE_MS + 60_000);
+            queueOnly("jti-old", Events.ACCOUNT_DISABLED, issSub("ada"));
+            receiver.pollOnce();
+            assertTrue(refused(receiver, "jti-old"), "refused at its first failure");
+            assertEquals(1, receiver.retriesPending());
+        } finally {
+            receiver.stop();
+        }
+    }
+
+    /**
      * A SET dropped from the first-failure map (here capped at one) is past
      * the redelivery bound when it comes again: refused, and its revocation
      * kept for retry, never given a fresh window.

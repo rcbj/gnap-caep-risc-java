@@ -506,7 +506,12 @@ public final class SignalsReceiver {
                 Caught.warn(later);
                 FirstFailure failed = firstFailed(jti);
                 long first = failed.at();
-                if (!failed.exhausted()) {
+                // A SET issued more than the bound ago is past it too, however
+                // recently it first failed here: so one forgotten by both
+                // bounded maps is not given a fresh window. Without an iat,
+                // only the failure record counts.
+                boolean old = later.issuedAtMs >= 0 && clock.getAsLong() - later.issuedAtMs > MAX_REDELIVERY_AGE_MS;
+                if (!failed.exhausted() && !old) {
                     report("ssf: SET " + jti + " could not be applied here and is left for redelivery");
                     continue;
                 }
@@ -617,7 +622,7 @@ public final class SignalsReceiver {
                 }
             }
         }
-        if (!unapplied.isEmpty()) throw new Redeliver(firstFailure, unapplied);
+        if (!unapplied.isEmpty()) throw new Redeliver(firstFailure, unapplied, iatMs == Long.MAX_VALUE ? -1 : iatMs - 999);
     }
 
     /**
@@ -794,10 +799,13 @@ public final class SignalsReceiver {
     static final class Redeliver extends RuntimeException {
         private static final long serialVersionUID = 1L;
         final transient List<RevocationRetries.Retry> unapplied;
+        /** The SET's {@code iat} in milliseconds, or -1 when it has none. */
+        final long issuedAtMs;
 
-        Redeliver(Throwable cause, List<RevocationRetries.Retry> unapplied) {
+        Redeliver(Throwable cause, List<RevocationRetries.Retry> unapplied, long issuedAtMs) {
             super("left for redelivery", cause);
             this.unapplied = unapplied;
+            this.issuedAtMs = issuedAtMs;
         }
     }
 
