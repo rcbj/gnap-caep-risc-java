@@ -637,6 +637,44 @@ class TokenCacheTest {
     }
 
     /**
+     * A session sealed under a key this process does not hold: its SET is
+     * left for redelivery, neither acknowledged nor refused, and a process
+     * holding the key carries it out when the SET comes again.
+     */
+    @Test
+    void aSessionUnderAKeyThisProcessLacksIsLeftForTheProcessThatHasIt() throws Exception {
+        SessionStore.Memory store = new SessionStore.Memory();
+        byte[] slots = key(17);
+        CacheKeyProvider older = CacheKeyProvider.of(Map.of("k1", key(16)), "k1", slots);
+        CacheKeyProvider newer = CacheKeyProvider.of(Map.of("k1", key(16), "k2", key(18)), "k2", slots);
+        Set<String> endedOld = ConcurrentHashMap.newKeySet();
+        Set<String> endedNew = ConcurrentHashMap.newKeySet();
+        SignalsReceiver lacking = sharing(store, older, endedOld);
+        SignalsReceiver holding = sharing(store, newer, endedNew);
+        holding.track(new SessionIndex.Tracked("K-1", "ada", null, null, null));
+        try {
+            lacking.start();
+            queueOnly("jti-key", Events.ACCOUNT_DISABLED, issSub("ada"));
+            lacking.pollOnce();
+            assertTrue(endedOld.isEmpty());
+            assertFalse(acknowledged(lacking, "jti-key"));
+            assertFalse(refused(lacking, "jti-key"), "not answered in setErrs");
+        } finally {
+            lacking.stop();
+        }
+        assertNotNull(holding.sessionIndex().get("K-1"), "the session is left for the process that has the key");
+        try {
+            // start polls once, at once: the SET comes again there.
+            holding.start();
+            assertEquals(Set.of("K-1"), endedNew, "the redelivery reaches the process holding the key");
+            assertNull(holding.sessionIndex().get("K-1"));
+            assertTrue(acknowledged(holding, "jti-key"));
+        } finally {
+            holding.stop();
+        }
+    }
+
+    /**
      * onEndSessions throwing changes nothing but the event's {@code ended}:
      * both sessions are removed from the index, and the SET is acknowledged.
      */

@@ -1,0 +1,118 @@
+// SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+// SPDX-License-Identifier: MIT
+
+package com.iyasec.gnap.ssf;
+
+import org.junit.jupiter.api.Test;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** The receiver's bounds on what it keeps for a revocation it could not apply here. */
+class RevocationRetriesTest {
+    private static RevocationRetries.Retry retry(int n, long since) {
+        return new RevocationRetries.Retry(Events.ACCOUNT_DISABLED, Map.of("person", "p-" + n), "jti-" + n, since, since);
+    }
+
+    @Test
+    void theRetryListKeepsTenThousandAndDropsTheOldestOutLoud() {
+        List<String> logged = new ArrayList<>();
+        RevocationRetries retries = new RevocationRetries(() -> 0L, logged::add);
+        assertEquals(10_000, RevocationRetries.MAX);
+        for (int n = 0; n < RevocationRetries.MAX; n++) retries.keep(retry(n, 0));
+        assertEquals(RevocationRetries.MAX, retries.size());
+        assertTrue(logged.isEmpty());
+        retries.keep(retry(RevocationRetries.MAX, 0));
+        assertEquals(RevocationRetries.MAX, retries.size(), "still at the cap");
+        assertEquals(1, logged.size());
+        assertTrue(logged.get(0).startsWith("ssf-retry-limit:"), logged.get(0));
+        // The oldest (p-0) went; every other entry, and the newest, are tried.
+        List<String> tried = new ArrayList<>();
+        for (int poll = 0; poll < RevocationRetries.MAX / RevocationRetries.BATCH; poll++) {
+            retries.apply(Long.MAX_VALUE, one -> {
+                tried.add(one.subject().get("person"));
+                return true;
+            });
+        }
+        assertEquals(RevocationRetries.MAX, tried.size());
+        assertFalse(tried.contains("p-0"), "the oldest was dropped");
+        assertTrue(tried.contains("p-" + RevocationRetries.MAX));
+        assertEquals(0, retries.size());
+    }
+
+    @Test
+    void aPollTriesAtMostAHundredAndTheHundredAndFirstGoesNext() {
+        RevocationRetries retries = new RevocationRetries(() -> 0L, line -> { });
+        assertEquals(100, RevocationRetries.BATCH);
+        for (int n = 0; n < 150; n++) retries.keep(retry(n, 0));
+        List<String> first = new ArrayList<>();
+        retries.apply(Long.MAX_VALUE, one -> {
+            first.add(one.subject().get("person"));
+            return false;
+        });
+        assertEquals(RevocationRetries.BATCH, first.size());
+        assertEquals("p-0", first.get(0));
+        assertEquals("p-99", first.get(99));
+        List<String> second = new ArrayList<>();
+        retries.apply(Long.MAX_VALUE, one -> {
+            second.add(one.subject().get("person"));
+            return false;
+        });
+        assertEquals("p-100", second.get(0), "the 101st is tried at the next poll");
+        assertEquals("p-149", second.get(49));
+        assertEquals("p-0", second.get(50), "then the front again, in turn");
+        assertEquals(150, retries.size(), "none applied, none lost");
+    }
+
+    @Test
+    void aPollStopsAfterTwoSecondsOnItsClock() {
+        AtomicLong now = new AtomicLong(1_000_000);
+        RevocationRetries retries = new RevocationRetries(now::get, line -> { });
+        assertEquals(2_000, RevocationRetries.BUDGET_MS);
+        for (int n = 0; n < 10; n++) retries.keep(retry(n, now.get()));
+        List<String> tried = new ArrayList<>();
+        retries.apply(Long.MAX_VALUE, one -> {
+            tried.add(one.subject().get("person"));
+            now.addAndGet(500);
+            return false;
+        });
+        assertEquals(List.of("p-0", "p-1", "p-2", "p-3"), tried, "2 s at 500 ms each");
+        tried.clear();
+        retries.apply(Long.MAX_VALUE, one -> {
+            tried.add(one.subject().get("person"));
+            now.addAndGet(500);
+            return false;
+        });
+        assertEquals("p-4", tried.get(0), "the next poll goes on from where the budget stopped");
+    }
+
+    @Test
+    void theFirstFailureMapKeepsTenThousandSetsAndDropsTheOldest() throws Exception {
+        SignalsReceiver receiver = new SignalsReceiver("https://transmitter.example", (ids, event) -> { }, Map.of(), null, 60_000L);
+        AtomicLong now = new AtomicLong(5_000);
+        receiver.clock(now::get);
+        Method firstFailed = SignalsReceiver.class.getDeclaredMethod("firstFailed", String.class);
+        firstFailed.setAccessible(true);
+        Field field = SignalsReceiver.class.getDeclaredField("redeliveries");
+        field.setAccessible(true);
+        Map<?, ?> redeliveries = (Map<?, ?>) field.get(receiver);
+        assertEquals(5_000L, firstFailed.invoke(receiver, "jti-0"));
+        now.set(6_000);
+        assertEquals(5_000L, firstFailed.invoke(receiver, "jti-0"), "a later failure keeps the first time");
+        for (int n = 1; n < 10_000; n++) firstFailed.invoke(receiver, "jti-" + n);
+        assertEquals(10_000, redeliveries.size());
+        assertTrue(redeliveries.containsKey("jti-0"));
+        firstFailed.invoke(receiver, "jti-10000");
+        assertEquals(10_000, redeliveries.size(), "still at the cap");
+        assertFalse(redeliveries.containsKey("jti-0"), "the oldest is dropped");
+        assertTrue(redeliveries.containsKey("jti-10000"));
+    }
+}
