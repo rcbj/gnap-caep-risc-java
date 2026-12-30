@@ -95,8 +95,36 @@ class RevocationRetriesTest {
     }
 
     @Test
-    void theFirstFailureMapKeepsTenThousandSetsAndDropsTheOldest() throws Exception {
+    void aPollThatRunsOutOfBudgetSaysSoOnce() {
+        List<String> logged = new ArrayList<>();
+        RevocationRetries retries = new RevocationRetries(() -> 0L, logged::add);
+        for (int n = 0; n < 250; n++) retries.keep(retry(n, 0));
+        retries.apply(Long.MAX_VALUE, one -> false);
+        assertEquals(1, logged.size(), String.valueOf(logged));
+        assertTrue(logged.get(0).startsWith("ssf-retry-budget: 100 of 250"), logged.get(0));
+        logged.clear();
+        RevocationRetries few = new RevocationRetries(() -> 0L, logged::add);
+        for (int n = 0; n < 5; n++) few.keep(retry(n, 0));
+        few.apply(Long.MAX_VALUE, one -> false);
+        assertTrue(logged.isEmpty(), "a list tried whole is not reported");
+    }
+
+    private static long firstAt(Object failure) throws Exception {
+        Method at = failure.getClass().getDeclaredMethod("at");
+        at.setAccessible(true);
+        return (Long) at.invoke(failure);
+    }
+
+    private static boolean exhausted(Object failure) throws Exception {
+        Method exhausted = failure.getClass().getDeclaredMethod("exhausted");
+        exhausted.setAccessible(true);
+        return (Boolean) exhausted.invoke(failure);
+    }
+
+    @Test
+    void theFirstFailureMapKeepsTenThousandSetsAndAnEvictedOneIsPastTheBound() throws Exception {
         SignalsReceiver receiver = new SignalsReceiver("https://transmitter.example", (ids, event) -> { }, Map.of(), null, 60_000L);
+        assertEquals(10_000, receiver.redeliveriesRemembered);
         AtomicLong now = new AtomicLong(5_000);
         receiver.clock(now::get);
         Method firstFailed = SignalsReceiver.class.getDeclaredMethod("firstFailed", String.class);
@@ -104,9 +132,11 @@ class RevocationRetriesTest {
         Field field = SignalsReceiver.class.getDeclaredField("redeliveries");
         field.setAccessible(true);
         Map<?, ?> redeliveries = (Map<?, ?>) field.get(receiver);
-        assertEquals(5_000L, firstFailed.invoke(receiver, "jti-0"));
+        assertEquals(5_000L, firstAt(firstFailed.invoke(receiver, "jti-0")));
         now.set(6_000);
-        assertEquals(5_000L, firstFailed.invoke(receiver, "jti-0"), "a later failure keeps the first time");
+        Object again = firstFailed.invoke(receiver, "jti-0");
+        assertEquals(5_000L, firstAt(again), "a later failure keeps the first time");
+        assertFalse(exhausted(again));
         for (int n = 1; n < 10_000; n++) firstFailed.invoke(receiver, "jti-" + n);
         assertEquals(10_000, redeliveries.size());
         assertTrue(redeliveries.containsKey("jti-0"));
@@ -114,5 +144,8 @@ class RevocationRetriesTest {
         assertEquals(10_000, redeliveries.size(), "still at the cap");
         assertFalse(redeliveries.containsKey("jti-0"), "the oldest is dropped");
         assertTrue(redeliveries.containsKey("jti-10000"));
+        Object evicted = firstFailed.invoke(receiver, "jti-0");
+        assertTrue(exhausted(evicted), "an evicted SET is past the bound, not given a fresh window");
+        assertEquals(5_000L, firstAt(evicted));
     }
 }

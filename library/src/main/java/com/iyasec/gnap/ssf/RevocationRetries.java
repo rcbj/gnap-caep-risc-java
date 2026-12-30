@@ -79,9 +79,11 @@ final class RevocationRetries {
     void apply(long keepMs, Predicate<Retry> apply) {
         long started = clock.getAsLong();
         // Each entry at most once a poll: one sent to the back is not reached again.
-        int limit = Math.min(BATCH, size());
-        for (int tried = 0; tried < limit; tried++) {
-            if (tried > 0 && clock.getAsLong() - started >= BUDGET_MS) return;
+        int waiting = size();
+        int limit = Math.min(BATCH, waiting);
+        int tried = 0;
+        for (; tried < limit; tried++) {
+            if (tried > 0 && clock.getAsLong() - started >= BUDGET_MS) break;
             Retry retry;
             synchronized (retries) {
                 Iterator<Retry> front = retries.values().iterator();
@@ -113,6 +115,11 @@ final class RevocationRetries {
                     }
                 }
             }
+        }
+        if (tried < waiting) {
+            // Once a poll: the rest wait for the next one, from where this stopped.
+            log.accept("ssf-retry-budget: " + tried + " of " + waiting + " revocations kept for retry were tried"
+                    + " this poll (at most " + BATCH + " or " + BUDGET_MS + " ms); the rest go next");
         }
     }
 

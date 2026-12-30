@@ -637,6 +637,41 @@ class TokenCacheTest {
     }
 
     /**
+     * A SET dropped from the first-failure map (here capped at one) is past
+     * the redelivery bound when it comes again: refused, and its revocation
+     * kept for retry, never given a fresh window.
+     */
+    @Test
+    void aSetEvictedFromTheFirstFailureMapIsRefusedAtItsNextDelivery() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger failDeletes = new java.util.concurrent.atomic.AtomicInteger(Integer.MAX_VALUE);
+        SessionStore store = failingDeletes(new SessionStore.Memory(), failDeletes);
+        CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key(19)), "k1", key(20));
+        SignalsReceiver receiver = sharing(store, keys, ConcurrentHashMap.newKeySet());
+        Field cap = SignalsReceiver.class.getDeclaredField("redeliveriesRemembered");
+        cap.setAccessible(true);
+        cap.setInt(receiver, 1);
+        receiver.track(new SessionIndex.Tracked("V-a", "ada", null, null, null));
+        receiver.track(new SessionIndex.Tracked("V-b", "bob", null, null, null));
+        try {
+            receiver.start();
+            queueOnly("jti-A", Events.ACCOUNT_DISABLED, issSub("ada"));
+            receiver.pollOnce();
+            assertFalse(refused(receiver, "jti-A"), "A is left for redelivery");
+            stub.queueEvent("jti-B", Events.ACCOUNT_DISABLED, issSub("bob"));
+            receiver.pollOnce();
+            assertFalse(refused(receiver, "jti-A"), "A is still in its window");
+            assertFalse(refused(receiver, "jti-B"), "B is left, and evicts A");
+            assertEquals(0, receiver.retriesPending());
+            receiver.pollOnce();
+            assertTrue(refused(receiver, "jti-A"), "A, evicted, is refused at its next delivery");
+            assertFalse(refused(receiver, "jti-B"));
+            assertEquals(1, receiver.retriesPending(), "A's revocation is kept for retry");
+        } finally {
+            receiver.stop();
+        }
+    }
+
+    /**
      * A session sealed under a key this process does not hold: its SET is
      * left for redelivery, neither acknowledged nor refused, and a process
      * holding the key carries it out when the SET comes again.

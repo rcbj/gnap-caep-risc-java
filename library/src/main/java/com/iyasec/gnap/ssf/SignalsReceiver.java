@@ -504,8 +504,9 @@ public final class SignalsReceiver {
                 // nor refused, so it is delivered again, for at most
                 // MAX_REDELIVERY_AGE_MS from its first failure.
                 Caught.warn(later);
-                long first = firstFailed(jti);
-                if (clock.getAsLong() - first < MAX_REDELIVERY_AGE_MS) {
+                FirstFailure failed = firstFailed(jti);
+                long first = failed.at();
+                if (!failed.exhausted()) {
                     report("ssf: SET " + jti + " could not be applied here and is left for redelivery");
                     continue;
                 }
@@ -677,9 +678,19 @@ public final class SignalsReceiver {
     public static final long MAX_REDELIVERY_AGE_MS = 15 * 60_000L;
     /** How far the transmitter's clock may be ahead of this one when a revocation is applied late. */
     public static final long REVOCATION_SKEW_MS = 60_000L;
-    private static final int REDELIVERIES_REMEMBERED = 10_000;
+    /** How many SETs' first failures are remembered; package-private so a test can make it small. */
+    int redeliveriesRemembered = 10_000;
     /** jti to when it first failed here; bounded, oldest first. */
     private final LinkedHashMap<String, Long> redeliveries = new LinkedHashMap<>();
+    /**
+     * The SETs dropped from {@link #redeliveries} to keep it bounded, with
+     * when they first failed: one of them is past the bound when it comes
+     * again, never given a fresh window. Bounded the same way.
+     */
+    private final LinkedHashMap<String, Long> evicted = new LinkedHashMap<>();
+
+    /** When a SET first failed here, and whether it is past the redelivery bound. */
+    private record FirstFailure(long at, boolean exhausted) {}
     private volatile java.util.function.LongSupplier clock = System::currentTimeMillis;
     private final RevocationRetries retries = new RevocationRetries(() -> clock.getAsLong(), this::report);
 
@@ -691,21 +702,32 @@ public final class SignalsReceiver {
         return retries.size();
     }
 
-    /** When a SET first failed here, recorded now when it had not. */
-    private long firstFailed(String jti) {
+    /**
+     * When a SET first failed here, recorded now when it had not, and
+     * whether it is past the bound: {@link #MAX_REDELIVERY_AGE_MS} since,
+     * or dropped from the bounded map meanwhile.
+     */
+    private FirstFailure firstFailed(String jti) {
         long now = clock.getAsLong();
         synchronized (redeliveries) {
+            Long dropped = evicted.get(jti);
+            if (dropped != null) return new FirstFailure(dropped, true);
             Long first = redeliveries.putIfAbsent(jti, now);
-            while (redeliveries.size() > REDELIVERIES_REMEMBERED) {
-                redeliveries.remove(redeliveries.keySet().iterator().next());
+            while (redeliveries.size() > redeliveriesRemembered) {
+                Map.Entry<String, Long> oldest = redeliveries.entrySet().iterator().next();
+                redeliveries.remove(oldest.getKey());
+                evicted.put(oldest.getKey(), oldest.getValue());
             }
-            return first == null ? now : first;
+            while (evicted.size() > redeliveriesRemembered) evicted.remove(evicted.keySet().iterator().next());
+            long at = first == null ? now : first;
+            return new FirstFailure(at, now - at >= MAX_REDELIVERY_AGE_MS);
         }
     }
 
     private void forgetRedelivery(String jti) {
         synchronized (redeliveries) {
             redeliveries.remove(jti);
+            evicted.remove(jti);
         }
     }
 
