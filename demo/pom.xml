@@ -30,6 +30,9 @@
     </dependency>
   </dependencies>
   <build>
+    <!-- No version in the jar's name, so the Dockerfile's COPY does not change
+         with the demo's version. -->
+    <finalName>${project.artifactId}</finalName>
     <plugins>
       <plugin>
         <artifactId>maven-compiler-plugin</artifactId>
