@@ -94,6 +94,57 @@ class RevocationRetriesTest {
         assertEquals("p-4", tried.get(0), "the next poll goes on from where the budget stopped");
     }
 
+    private static List<String[]> sessions(String prefix, int count) {
+        List<String[]> out = new ArrayList<>();
+        for (int n = 0; n < count; n++) out.add(new String[] {prefix + n, "m-" + prefix + n});
+        return out;
+    }
+
+    @Test
+    void aCaptureHoldsAtMostAThousandSessions() {
+        assertEquals(1_000, RevocationRetries.MAX_CAPTURED);
+        RevocationRetries.Retry big = new RevocationRetries.Retry(Events.ACCOUNT_DISABLED, Map.of("person", "ada"), "j", 0, 0,
+                sessions("a-", 1_500), true);
+        assertEquals(1_000, big.captured().size(), "one beyond the cap is not captured, so it is kept");
+        assertEquals("a-999", big.captured().get(999)[0]);
+        RevocationRetries.Retry one = new RevocationRetries.Retry(Events.ACCOUNT_DISABLED, Map.of("person", "ada"), "j", 0, 0,
+                sessions("b-", 800), true);
+        RevocationRetries.Retry two = new RevocationRetries.Retry(Events.ACCOUNT_DISABLED, Map.of("person", "ada"), "j", 0, 0,
+                sessions("c-", 800), true);
+        assertEquals(1_000, one.merged(two).captured().size(), "a merge stays at the cap");
+        assertEquals(1_000, one.capturedAs(sessions("d-", 800)).captured().size(), "and so does a capture added to one");
+    }
+
+    @Test
+    void aCaptureTakenOnAMergedRetryKeepsWhatItHeld() {
+        RevocationRetries.Retry unread = new RevocationRetries.Retry(Events.ACCOUNT_DISABLED, Map.of("person", "ada"), "j", 0, 0,
+                List.<String[]>of(new String[] {"s-1", "m-1"}), false);
+        RevocationRetries.Retry now = unread.capturedAs(List.<String[]>of(new String[] {"s-2", "m-2"}, new String[] {"s-1", "m-1"}));
+        assertTrue(now.listed());
+        assertEquals(2, now.captured().size());
+        assertEquals("s-1", now.captured().get(0)[0]);
+        assertEquals("s-2", now.captured().get(1)[0]);
+    }
+
+    @Test
+    void sessionsWithoutAMarkerAreLeftOutOfACaptureAndLoggedOnce() throws Exception {
+        SignalsReceiver receiver = new SignalsReceiver("https://transmitter.example", (ids, event) -> { }, Map.of(), null, 60_000L);
+        List<String> logged = new ArrayList<>();
+        receiver.setOnError(logged::add);
+        Method withMarkers = SignalsReceiver.class.getDeclaredMethod("withMarkers", List.class);
+        withMarkers.setAccessible(true);
+        List<String[]> captured = List.of(new String[] {"s-1", null}, new String[] {"s-2", "m-2"}, new String[] {"s-3", null});
+        @SuppressWarnings("unchecked")
+        List<String[]> kept = (List<String[]>) withMarkers.invoke(receiver, captured);
+        assertEquals(1, kept.size());
+        assertEquals("s-2", kept.get(0)[0]);
+        assertEquals(1, logged.size(), String.valueOf(logged));
+        assertTrue(logged.get(0).contains("2 session(s)"), logged.get(0));
+        logged.clear();
+        withMarkers.invoke(receiver, List.<String[]>of(new String[] {"s-4", "m-4"}));
+        assertTrue(logged.isEmpty(), "nothing to say when every one has a marker");
+    }
+
     @Test
     void anIatOfZeroOrLessIsNoIat() throws Exception {
         Method iatBound = SignalsReceiver.class.getDeclaredMethod("iatBound", Object.class);

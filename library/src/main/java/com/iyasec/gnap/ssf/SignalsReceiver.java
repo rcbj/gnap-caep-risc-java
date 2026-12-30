@@ -527,7 +527,7 @@ public final class SignalsReceiver {
                         if (atFirst.key().equals(retry.key())) capture = atFirst;
                     }
                     retries.keep(new RevocationRetries.Retry(retry.eventType(), retry.subject(), jti, first,
-                            withSkew(Math.min(first, retry.boundMs())), capture.captured(), capture.listed()));
+                            withSkew(Math.min(first, retry.boundMs())), withMarkers(capture.captured()), capture.listed()));
                 }
                 report("ssf-redelivery-limit: SET " + jti + " could not be applied here for "
                         + (MAX_REDELIVERY_AGE_MS / 60_000) + " minutes and is refused; its revocation is kept and"
@@ -866,7 +866,7 @@ public final class SignalsReceiver {
                 endSessions(found, covered, List.of(), event, false);
                 return retry;
             }
-            current = retry.capturedAs(listing.unreadable());
+            current = retry.capturedAs(withMarkers(listing.unreadable()));
         }
         // Of the sessions this process cannot open, only the sign-ins
         // captured, still in their slots: a newer sign-in in the same slot,
@@ -893,6 +893,27 @@ public final class SignalsReceiver {
         }
         report("ssf: a revocation (" + retry.eventType() + ") kept for retry is applied");
         return null;
+    }
+
+    /**
+     * The captured sessions that carry a sign-in marker. One written without
+     * a marker cannot be matched, so it is not captured (it is kept); that is
+     * logged once for the capture.
+     */
+    private List<String[]> withMarkers(List<String[]> captured) {
+        List<String[]> out = new ArrayList<>();
+        int skipped = 0;
+        for (String[] one : captured) {
+            if (one[0] != null && one[1] != null) {
+                out.add(one);
+            } else {
+                skipped++;
+            }
+        }
+        if (skipped > 0) {
+            report("ssf: " + skipped + " session(s) this process cannot open carry no sign-in marker; a late revocation keeps them");
+        }
+        return out;
     }
 
     private void applyRetries() {

@@ -26,6 +26,22 @@ import java.util.function.Predicate;
 final class RevocationRetries {
     /** At most this many revocations wait to be applied again. */
     static final int MAX = 10_000;
+    /** At most this many sessions this process cannot open are captured for one revocation. */
+    static final int MAX_CAPTURED = 1_000;
+
+    /** Both captures, without repeats, in order, up to {@link #MAX_CAPTURED}. */
+    static List<String[]> union(List<String[]> first, List<String[]> second) {
+        List<String[]> out = new java.util.ArrayList<>();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (List<String[]> part : List.of(first, second)) {
+            for (String[] one : part) {
+                if (out.size() >= MAX_CAPTURED) return out;
+                if (seen.add(java.util.Arrays.asList(one).toString())) out.add(one);
+            }
+        }
+        return out;
+    }
+
     /** At most this many are tried in one poll. */
     static final int BATCH = 100;
     /** And for at most this long. */
@@ -44,12 +60,17 @@ final class RevocationRetries {
     record Retry(String eventType, Map<String, String> subject, String jti, long since, long boundMs, List<String[]> captured,
                  boolean listed) {
         Retry {
-            captured = captured == null ? List.of() : List.copyOf(captured);
+            // Bounded: an entry beyond the cap is not captured, so it is kept
+            // and never deleted unread.
+            captured = captured == null ? List.of() : List.copyOf(captured.size() > MAX_CAPTURED ? captured.subList(0, MAX_CAPTURED) : captured);
         }
 
-        /** The same retry, with the capture taken at a listing that was read. */
+        /**
+         * The same retry, with the capture taken at a listing that was read,
+         * added to what it already held (from a merge, say).
+         */
         Retry capturedAs(List<String[]> now) {
-            return new Retry(eventType, subject, jti, since, boundMs, now, true);
+            return new Retry(eventType, subject, jti, since, boundMs, union(captured, now), true);
         }
 
         String key() {
@@ -58,12 +79,7 @@ final class RevocationRetries {
 
         /** This retry and another for the same event and subject, as one. */
         Retry merged(Retry other) {
-            List<String[]> both = new java.util.ArrayList<>(captured);
-            for (String[] one : other.captured) {
-                boolean known = false;
-                for (String[] mine : captured) known |= java.util.Arrays.equals(mine, one);
-                if (!known) both.add(one);
-            }
+            List<String[]> both = union(captured, other.captured);
             // The later bound reaches every session the earlier one did.
             // Captured as read only when both were: one never read captures again.
             return new Retry(eventType, subject, jti, Math.min(since, other.since), Math.max(boundMs, other.boundMs), both,
