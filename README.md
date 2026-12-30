@@ -42,7 +42,7 @@ GnapClient.Finished done = gnap.finishRedirect(query, List.of(started.pending.id
 
 `signals: false` does not start the Shared Signals receiver, does not require transmitter metadata, and drops `ssf.read` and `ssf.manage` from the GNAP access. The resolved configuration includes `signals: false`. If those two rights were the only ones, configuration fails and asks for another right the authorization server grants. Any other value fails with `signals must be true or false`.
 
-`ssf.pollIntervalMs` is the poll interval in milliseconds. `SignalsReceiver.stop` marks the PEP's stream down and returns without waiting for the poll thread.
+`ssf.pollIntervalMs` is the poll interval in milliseconds; it must be positive, and `SignalsReceiver` refuses zero or a negative value. After a failed poll the receiver waits four intervals, at least one second and at most a minute. `SignalsReceiver.stop` marks the PEP's stream down and returns without waiting for the poll thread.
 
 ### A refused credential: `setOnUnauthorized`
 
@@ -188,7 +188,7 @@ What this library verifies, what it signs, and what it encrypts or decrypts is i
 
 A caught exception is written to `java.lang.System.Logger` with its stack. The JDK sends that logger to `java.util.logging` unless the application installs a `System.LoggerFinder`. Where this library already threw `GnapError`, it still throws `GnapError`, and the caught exception is the cause.
 
-A catch that recovers does not throw. It is still logged. A poll is retried, the next signing key is tried, an HTTP error body is read, sign-out still finishes after a revoke fails, and a Shared Signals handler that throws does not stop acknowledgement of that event. Passing a `GnapError` through is not logged again: the foreign exception was logged where it was caught.
+A catch that recovers does not throw. It is still logged. A poll is retried, the next signing key is tried, an HTTP error body is read, sign-out still finishes after a revoke fails, and a Shared Signals handler that throws does not stop acknowledgement of that event. A Shared Signals poll that fails in any way reaches every caller waiting on it as a `GnapError` (the failure is its cause), and the poll loop backs off and polls again; only a `VirtualMachineError` stops the loop: the receiver is marked stopped (`isRunning()` false) and the PEP's stream reported down first, and then the error itself reaches the caller and every waiter. A handler, `onEndSessions` or `onUnauthorized` callback that throws any other error is logged like an exception and the event is still acknowledged; a `VirtualMachineError` from one fails the poll, and the event is delivered again. Passing a `GnapError` through is not logged again: the foreign exception was logged where it was caught.
 
 ## License
 
