@@ -742,6 +742,32 @@ class TokenCacheTest {
         }
     }
 
+    /**
+     * An account-wide event ends every session of the person, even when
+     * its subject also names one provider session.
+     */
+    @Test
+    void anAccountWideEventEndsEverySessionOfThePerson() throws Exception {
+        SessionStore.Memory store = new SessionStore.Memory();
+        CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key(21)), "k1", key(22));
+        Set<String> ended = ConcurrentHashMap.newKeySet();
+        SignalsReceiver receiver = sharing(store, keys, ended);
+        receiver.endOn(List.of(Events.ACCOUNT_DISABLED, Events.CREDENTIAL_CHANGE));
+        receiver.track(new SessionIndex.Tracked("W-1", "ada", null, "sid-1", null));
+        receiver.track(new SessionIndex.Tracked("W-2", "ada", null, "sid-2", null));
+        try {
+            receiver.start();
+            Map<String, Object> complex = Map.of("format", "complex", "user", issSub("ada"), "session", Map.of("format", "opaque", "id", "sid-1"));
+            queueOnly("jti-account", Events.CREDENTIAL_CHANGE, complex);
+            receiver.pollOnce();
+        } finally {
+            receiver.stop();
+        }
+        assertEquals(Set.of("W-1", "W-2"), ended);
+        assertNull(receiver.sessionIndex().get("W-1"));
+        assertNull(receiver.sessionIndex().get("W-2"));
+    }
+
     @Test
     void anEventThatDoesNotEndASessionLeavesTheStoreAlone() throws Exception {
         SessionStore.Memory store = new SessionStore.Memory();

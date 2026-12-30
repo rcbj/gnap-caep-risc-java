@@ -806,15 +806,19 @@ public final class SignalsReceiver {
 
     private Found sessionsFor(String type, Map<String, String> subject) {
         if (Events.VERIFICATION.equals(type) || Events.STREAM_UPDATED.equals(type)) return new Found(List.of(), null, null);
-        if (subject.get("idp_session") != null) {
-            List<String> found = index.byIdpSession(subject.get("idp_session"));
-            if (!found.isEmpty() || Events.SESSION_REVOKED.equals(type)) return new Found(found, SessionIndex.SID, subject.get("idp_session"));
+        // Only CAEP session-revoked is about one provider session. Any other
+        // event is about the account: it ends every session of the person,
+        // whatever session the subject also names.
+        String idpSession = subject.get("idp_session");
+        if (idpSession != null && Events.SESSION_REVOKED.equals(type)) {
+            return new Found(index.byIdpSession(idpSession), SessionIndex.SID, idpSession);
         }
         if (subject.get("person") != null) return new Found(index.byPerson(subject.get("person")), SessionIndex.PERSON, subject.get("person"));
         if (subject.get("email") != null) {
             String email = subject.get("email").toLowerCase(java.util.Locale.ROOT);
             return new Found(index.byEmail(email), SessionIndex.EMAIL, email);
         }
+        if (idpSession != null) return new Found(index.byIdpSession(idpSession), SessionIndex.SID, idpSession);
         return new Found(List.of(), null, null);
     }
 
