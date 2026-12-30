@@ -34,13 +34,22 @@ final class RevocationRetries {
     /**
      * One revocation: its event type, its subject, the SET it came in, when
      * it was first kept, the latest creation time of a session it removes
-     * ({@code boundMs}), and the sessions this process could not open at
-     * the SET's first failure, each {localId, sign-in marker}: only those
-     * sign-ins are removed of the ones it cannot open.
+     * ({@code boundMs}), and the sessions this process could not open when
+     * the subject's list was first read, each {localId, sign-in marker}:
+     * only those sign-ins are removed of the ones it cannot open.
+     * {@code listed} says whether that list was read at all; while it was
+     * not, nothing is captured, and the retry captures at the first listing
+     * it can read.
      */
-    record Retry(String eventType, Map<String, String> subject, String jti, long since, long boundMs, List<String[]> captured) {
+    record Retry(String eventType, Map<String, String> subject, String jti, long since, long boundMs, List<String[]> captured,
+                 boolean listed) {
         Retry {
             captured = captured == null ? List.of() : List.copyOf(captured);
+        }
+
+        /** The same retry, with the capture taken at a listing that was read. */
+        Retry capturedAs(List<String[]> now) {
+            return new Retry(eventType, subject, jti, since, boundMs, now, true);
         }
 
         String key() {
@@ -56,7 +65,9 @@ final class RevocationRetries {
                 if (!known) both.add(one);
             }
             // The later bound reaches every session the earlier one did.
-            return new Retry(eventType, subject, jti, Math.min(since, other.since), Math.max(boundMs, other.boundMs), both);
+            // Captured as read only when both were: one never read captures again.
+            return new Retry(eventType, subject, jti, Math.min(since, other.since), Math.max(boundMs, other.boundMs), both,
+                    listed && other.listed);
         }
     }
 
@@ -93,6 +104,14 @@ final class RevocationRetries {
      * dropped; one that was not goes to the back.
      */
     void apply(long keepMs, Predicate<Retry> apply) {
+        attempt(keepMs, retry -> apply.test(retry) ? null : retry);
+    }
+
+    /**
+     * As {@link #apply}, but {@code attempt} answers null when the retry was
+     * applied, or the retry to keep (with a capture it took, say).
+     */
+    void attempt(long keepMs, java.util.function.Function<Retry, Retry> attempt) {
         long started = clock.getAsLong();
         // Each entry at most once a poll: one sent to the back is not reached again.
         int waiting = size();
@@ -108,6 +127,7 @@ final class RevocationRetries {
                 front.remove();
             }
             boolean done = false;
+            Retry kept = retry;
             try {
                 done = clock.getAsLong() - retry.since() >= keepMs;
                 if (done) {
@@ -115,14 +135,19 @@ final class RevocationRetries {
                             + ") kept for retry is older than the session index's lifetime and is dropped");
                 } else {
                     try {
-                        done = apply.test(retry);
+                        Retry next = attempt.apply(retry);
+                        if (next == null) {
+                            done = true;
+                        } else {
+                            kept = next;
+                        }
                     } catch (RuntimeException err) {
                         Caught.warn(err);
                     }
                 }
             } finally {
                 // Put back whatever happened, an Error included, unless it was applied or expired.
-                if (!done) putBack(retry);
+                if (!done) putBack(kept);
             }
         }
         if (tried < waiting) {

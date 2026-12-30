@@ -19,7 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** The receiver's bounds on what it keeps for a revocation it could not apply here. */
 class RevocationRetriesTest {
     private static RevocationRetries.Retry retry(int n, long since) {
-        return new RevocationRetries.Retry(Events.ACCOUNT_DISABLED, Map.of("person", "p-" + n), "jti-" + n, since, since, List.of());
+        return new RevocationRetries.Retry(Events.ACCOUNT_DISABLED, Map.of("person", "p-" + n), "jti-" + n, since, since, List.of(), true);
     }
 
     @Test

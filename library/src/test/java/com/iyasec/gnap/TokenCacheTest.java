@@ -800,6 +800,64 @@ class TokenCacheTest {
     }
 
     /**
+     * When the person's list could not be read at the first failure,
+     * nothing was captured: past the bound the retry stays pending and
+     * deletes nothing. The first listing it can read is the capture, and
+     * the session captured then goes, while one listed after it is kept.
+     */
+    @Test
+    void anUnreadListIsCapturedAtTheFirstListingTheRetryCanRead() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger failDeletes = new java.util.concurrent.atomic.AtomicInteger();
+        SessionStore store = failingDeletes(new SessionStore.Memory(), failDeletes);
+        byte[] slots = key(33);
+        CacheKeyProvider lacking = CacheKeyProvider.of(Map.of("k1", key(34)), "k1", slots);
+        CacheKeyProvider newer = CacheKeyProvider.of(Map.of("k1", key(34), "k2", key(35)), "k2", slots);
+        CacheKeyProvider both = CacheKeyProvider.of(Map.of("k1", key(34), "k2", key(35)), "k1", slots);
+        SessionIndex.Index other = new SessionIndex.Index(store, newer);
+        SessionIndex.Index rewriter = new SessionIndex.Index(store, both);
+        other.add(new SessionIndex.Tracked("L-1", "ada", null, null, null));
+        Set<String> ended = ConcurrentHashMap.newKeySet();
+        SignalsReceiver receiver = sharing(store, lacking, ended);
+        java.util.concurrent.atomic.AtomicLong ahead = new java.util.concurrent.atomic.AtomicLong();
+        java.lang.reflect.Method clock = SignalsReceiver.class.getDeclaredMethod("clock", java.util.function.LongSupplier.class);
+        clock.setAccessible(true);
+        clock.invoke(receiver, (java.util.function.LongSupplier) () -> System.currentTimeMillis() + ahead.get());
+        try {
+            receiver.start();
+            queueOnly("jti-unread", Events.ACCOUNT_DISABLED, issSub("ada"));
+            receiver.pollOnce();
+            assertFalse(refused(receiver, "jti-unread"), "ada's list cannot be read here: left for redelivery");
+
+            ahead.set(SignalsReceiver.MAX_REDELIVERY_AGE_MS + 60_000);
+            receiver.pollOnce();
+            assertTrue(refused(receiver, "jti-unread"));
+            assertEquals(1, receiver.retriesPending());
+            receiver.pollOnce();
+            assertEquals(1, receiver.retriesPending(), "nothing captured yet: the retry stays pending");
+            assertNotNull(other.get("L-1"), "and deletes nothing");
+
+            // Another process writes ada's list under k1: readable here, L-1 still not.
+            rewriter.add(new SessionIndex.Tracked("Z-1", "ada", null, null, null));
+            rewriter.remove("Z-1");
+            failDeletes.set(1);
+            receiver.pollOnce();
+            assertEquals(1, receiver.retriesPending(), "captured, and its removal failed once");
+            assertNotNull(other.get("L-1"));
+
+            // A sign-in listed after the capture, also sealed under k2.
+            other.add(new SessionIndex.Tracked("L-3", "ada", null, null, null));
+            rewriter.add(new SessionIndex.Tracked("Z-2", "ada", null, null, null));
+            rewriter.remove("Z-2");
+            receiver.pollOnce();
+            assertEquals(0, receiver.retriesPending(), "applied, with no failure for the later sign-in");
+            assertNull(other.get("L-1"), "the captured session goes");
+            assertNotNull(other.get("L-3"), "the one listed after the capture is kept");
+        } finally {
+            receiver.stop();
+        }
+    }
+
+    /**
      * A session sealed under a key this process does not hold: its SET is
      * left for redelivery, neither acknowledged nor refused, and a process
      * holding the key carries it out when the SET comes again.
