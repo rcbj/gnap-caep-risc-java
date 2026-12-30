@@ -393,6 +393,54 @@ class SessionIndexTest {
         assertFalse(store.everything().contains("session/s1"), "the slot is still a hash");
     }
 
+    /**
+     * An entry written without a creation time is stamped when this index
+     * first reads it, and expires a lifetime after that; its creation time
+     * stays unknown, so a late revocation still covers it.
+     */
+    @Test
+    void anEntryWithoutACreationTimeExpiresALifetimeAfterItIsFirstSeen() {
+        AtomicLong now = new AtomicLong(1_000_000);
+        SessionStore.Memory store = new SessionStore.Memory();
+        SessionIndex.Index index = new SessionIndex.Index(store, null, new CacheLifetimes(0, 3600));
+        index.clock(now::get);
+        index.add(new SessionIndex.Tracked("s1", "ada", null, null, null));
+        String key = store.keys("session/").get(0);
+        String written = store.get(key);
+        String legacy = written.replaceAll(",?\"createdAt\":\\d+", "").replaceAll(",?\"lastUsedAt\":\\d+", "");
+        assertFalse(legacy.contains("createdAt"), legacy);
+        store.put(key, legacy);
+
+        now.set(50_000_000);
+        assertNotNull(index.get("s1"), "first seen now");
+        assertTrue(store.get(key).contains("\"firstSeenAt\":50000000"), store.get(key));
+        assertNull(index.createdAt("s1"), "its creation time stays unknown, for a late revocation");
+        assertEquals(List.of("s1"), index.byPerson("ada"));
+        now.set(50_000_000 + 3_599_999);
+        assertNotNull(index.get("s1"));
+        now.set(50_000_000 + 3_600_000);
+        assertNull(index.get("s1"), "a lifetime after it was first seen");
+        assertTrue(store.keys("session/").isEmpty());
+    }
+
+    /** A late revocation, bounded before an entry was first seen, still removes one of unknown creation time. */
+    @Test
+    void aLateRevocationStillCoversAnEntryOfUnknownCreationTime() {
+        AtomicLong now = new AtomicLong(1_000_000);
+        SessionStore.Memory store = new SessionStore.Memory();
+        SessionIndex.Index index = new SessionIndex.Index(store, null);
+        index.clock(now::get);
+        index.add(new SessionIndex.Tracked("s1", "ada", null, null, null));
+        String key = store.keys("session/").get(0);
+        store.put(key, store.get(key).replaceAll(",?\"createdAt\":\\d+", "").replaceAll(",?\"lastUsedAt\":\\d+", ""));
+        now.set(90_000_000);
+        assertNotNull(index.get("s1"));
+        long bound = 2_000_000;
+        Long created = index.createdAt("s1");
+        assertTrue(created == null || created <= bound, "covered by a revocation bounded at " + bound);
+        assertNull(created);
+    }
+
     @Test
     void lifetimesAreCheckedAtReadAndTouchWritesAtMostOnceAMinute() {
         AtomicLong now = new AtomicLong(1_000_000);

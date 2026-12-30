@@ -152,7 +152,7 @@ public final class SessionIndex {
                     session.email == null ? null : session.email.toLowerCase(Locale.ROOT),
                     session.idpSession, session.expiresAt);
             String slot = slot(SESSION, session.localId);
-            String value = encode(SESSION, slot, entryJson(kept, now, now));
+            String value = encode(SESSION, slot, entryJson(kept, now, now, 0));
             // The lists first: a session that is stored is always findable by
             // a revocation. A list this process cannot open refuses the add,
             // and what this add put in the other lists is taken out again.
@@ -295,7 +295,7 @@ public final class SessionIndex {
                 return;
             }
             if (!lifetimes.due(found.lastUsedAt, now)) return;
-            store.compareAndSet("session/" + slot, raw, encode(SESSION, slot, entryJson(found.tracked, found.createdAt, now)));
+            store.compareAndSet("session/" + slot, raw, encode(SESSION, slot, entryJson(found.tracked, found.createdAt, now, found.firstSeenAt)));
         }
 
         public List<String> byPerson(String person) {
@@ -396,7 +396,25 @@ public final class SessionIndex {
             // Sealed under a key this process lacks: not available here, and kept.
             if (read.status == CacheSeal.Status.MISSING_KEY) return null;
             Entry found = read.entry;
-            if (found == null || expired(found, clock.getAsLong())) {
+            long now = clock.getAsLong();
+            if (found != null && found.startedAt() <= 0) {
+                // Written without a creation time: stamp when it was first
+                // seen, once, so its absolute lifetime runs from here. A lost
+                // compare-and-set means another reader stamped it first.
+                found = new Entry(found.tracked, found.createdAt, found.lastUsedAt, now);
+                try {
+                    String stamped = encode(SESSION, slot, entryJson(found.tracked, found.createdAt, found.lastUsedAt, now));
+                    if (!store.compareAndSet("session/" + slot, raw, stamped)) {
+                        String current = store.get("session/" + slot);
+                        Read again = current == null ? null : decodeEntry(slot, current);
+                        if (again == null) return null;
+                        if (again.entry != null && again.entry.startedAt() > 0) found = again.entry;
+                    }
+                } catch (RuntimeException err) {
+                    Caught.warn(err);
+                }
+            }
+            if (found == null || expired(found, now)) {
                 if (store.compareAndSet("session/" + slot, raw, null) && found != null) unlist(found.tracked, null);
                 return null;
             }
@@ -405,7 +423,8 @@ public final class SessionIndex {
 
         private boolean expired(Entry entry, long now) {
             if (entry.tracked.expiresAt != null && entry.tracked.expiresAt <= now) return true;
-            return lifetimes.expired(entry.createdAt, entry.lastUsedAt, now);
+            long started = entry.startedAt();
+            return lifetimes.expired(started, entry.lastUsedAt > 0 ? entry.lastUsedAt : started, now);
         }
 
         /** Takes {@code old}'s names out of the lists, except those {@code kept} still has. */
@@ -497,7 +516,8 @@ public final class SessionIndex {
                         doc.get("expiresAt") instanceof Number number ? number.longValue() : null);
                 long created = doc.get("createdAt") instanceof Number number ? number.longValue() : 0L;
                 long used = doc.get("lastUsedAt") instanceof Number number ? number.longValue() : created;
-                return new Read(CacheSeal.Status.OPENED, new Entry(tracked, created, used));
+                long seen = doc.get("firstSeenAt") instanceof Number number ? number.longValue() : 0L;
+                return new Read(CacheSeal.Status.OPENED, new Entry(tracked, created, used, seen));
             } catch (RuntimeException err) {
                 // Not an entry of this index: treated as absent and deleted.
                 Caught.warn(err);
@@ -543,7 +563,7 @@ public final class SessionIndex {
 
         private static final java.security.SecureRandom REVISIONS = new java.security.SecureRandom();
 
-        private static String entryJson(Tracked tracked, long createdAt, long lastUsedAt) {
+        private static String entryJson(Tracked tracked, long createdAt, long lastUsedAt, long firstSeenAt) {
             Map<String, Object> doc = new LinkedHashMap<>();
             doc.put("localId", tracked.localId);
             if (tracked.person != null) doc.put("person", tracked.person);
@@ -552,6 +572,7 @@ public final class SessionIndex {
             if (tracked.expiresAt != null) doc.put("expiresAt", tracked.expiresAt);
             doc.put("createdAt", createdAt);
             doc.put("lastUsedAt", lastUsedAt);
+            if (firstSeenAt > 0) doc.put("firstSeenAt", firstSeenAt);
             return Json.dumps(doc);
         }
 
@@ -565,7 +586,18 @@ public final class SessionIndex {
         }
     }
 
-    private record Entry(Tracked tracked, long createdAt, long lastUsedAt) {}
+    /**
+     * A session's entry. {@code createdAt} is 0 when the entry was written
+     * without it; {@code firstSeenAt} is then when this index first read it,
+     * stamped once, and measures its absolute lifetime. A late revocation
+     * still treats the creation time as unknown, and so covers it.
+     */
+    private record Entry(Tracked tracked, long createdAt, long lastUsedAt, long firstSeenAt) {
+        /** The time the lifetimes are measured from. */
+        long startedAt() {
+            return createdAt > 0 ? createdAt : firstSeenAt;
+        }
+    }
 
     private record Decoded(CacheSeal.Status status, String json) {}
 
