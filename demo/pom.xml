@@ -5,7 +5,7 @@
   <parent>
     <groupId>com.iyasec</groupId>
     <artifactId>gnap-caep-risc-build</artifactId>
-    <version>0.1.1</version>
+    <version>0.2.0</version>
   </parent>
   <artifactId>gnap-caep-risc-demo</artifactId>
   <name>gnap-caep-risc demo</name>
@@ -30,6 +30,9 @@
     </dependency>
   </dependencies>
   <build>
+    <!-- No version in the jar's name, so the Dockerfile's COPY does not change
+         with the demo's version. -->
+    <finalName>${project.artifactId}</finalName>
     <plugins>
       <plugin>
         <artifactId>maven-compiler-plugin</artifactId>
@@ -37,7 +40,7 @@
       </plugin>
       <plugin>
         <artifactId>maven-surefire-plugin</artifactId>
-        <version>3.6.1</version>
+        <version>3.7.0</version>
         <configuration>
           <!-- TrustChainTest runs scripts/ and reads demo/gnap.json from the repository root. -->
           <workingDirectory>${project.basedir}/..</workingDirectory>

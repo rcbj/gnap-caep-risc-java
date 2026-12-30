@@ -111,6 +111,11 @@ public final class Http {
         } catch (java.net.SocketTimeoutException err) {
             Caught.error(err);
             throw new GnapError(code, url + " did not answer within 15 s", err);
+        } catch (InterruptedException err) {
+            // The JDK client (PATCH) was interrupted: the thread keeps its interrupt.
+            Thread.currentThread().interrupt();
+            Caught.error(err);
+            throw new GnapError(code, url + ": the request was interrupted", err);
         } catch (Exception err) {
             Caught.error(err);
             String message = err.getMessage() == null ? err.getClass().getSimpleName() : err.getMessage();

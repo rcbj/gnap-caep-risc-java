@@ -36,5 +36,11 @@ public class GnapError extends RuntimeException {
             this.accessToken = accessToken;
             this.wait = wait;
         }
+
+        /** The access token is never printed. */
+        @Override
+        public String toString() {
+            return "Continuation[uri=" + uri + ", accessToken=<redacted>, wait=" + wait + "]";
+        }
     }
 }

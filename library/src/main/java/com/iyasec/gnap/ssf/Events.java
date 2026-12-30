@@ -42,8 +42,22 @@ public final class Events {
             SESSION_REVOKED, CREDENTIAL_CHANGE, ASSURANCE_LEVEL_CHANGE, TOKEN_CLAIMS_CHANGE,
             ACCOUNT_DISABLED, ACCOUNT_ENABLED, ACCOUNT_PURGED, CREDENTIAL_COMPROMISE,
             SESSIONS_REVOKED, ACCOUNT_CREDENTIAL_CHANGE_REQUIRED);
+    /**
+     * The events that end the sessions they name by default: the receiver
+     * calls {@code onEndSessions} and removes them from its session index.
+     * {@link SignalsReceiver#endOn} replaces the list.
+     */
     public static final List<String> DEFAULT_ENDING = List.of(
             SESSION_REVOKED, ACCOUNT_DISABLED, ACCOUNT_PURGED, CREDENTIAL_COMPROMISE, SESSIONS_REVOKED);
+    /**
+     * The events that remove the client's cached state for their subject
+     * (docs/token-cache.md): {@link #DEFAULT_ENDING} and the credential,
+     * claims and identifier changes. A session ends on the last three only
+     * when {@link SignalsReceiver#endOn} names them.
+     */
+    public static final List<String> CACHE_REVOKING = List.of(
+            SESSION_REVOKED, ACCOUNT_DISABLED, ACCOUNT_PURGED, CREDENTIAL_COMPROMISE, SESSIONS_REVOKED,
+            CREDENTIAL_CHANGE, TOKEN_CLAIMS_CHANGE, IDENTIFIER_CHANGED);
 
     private Events() {}
 
