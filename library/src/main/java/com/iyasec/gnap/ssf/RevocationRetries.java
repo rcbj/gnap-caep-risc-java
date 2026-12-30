@@ -91,35 +91,42 @@ final class RevocationRetries {
                 retry = front.next();
                 front.remove();
             }
-            boolean done = clock.getAsLong() - retry.since() >= keepMs;
-            if (done) {
-                log.accept("ssf-retry-expired: a revocation (" + retry.eventType()
-                        + ") kept for retry is older than the session index's lifetime and is dropped");
-            } else {
-                try {
-                    done = apply.test(retry);
-                } catch (RuntimeException err) {
-                    Caught.warn(err);
-                }
-            }
-            if (!done) {
-                synchronized (retries) {
-                    // A newer one for the same event and subject, kept meanwhile, wins.
-                    Retry newer = retries.get(retry.key());
-                    if (newer == null) {
-                        retries.put(retry.key(), retry);
-                    } else {
-                        retries.remove(retry.key());
-                        retries.put(retry.key(), new Retry(newer.eventType(), newer.subject(), newer.jti(),
-                                Math.min(newer.since(), retry.since()), Math.max(newer.boundMs(), retry.boundMs())));
+            boolean done = false;
+            try {
+                done = clock.getAsLong() - retry.since() >= keepMs;
+                if (done) {
+                    log.accept("ssf-retry-expired: a revocation (" + retry.eventType()
+                            + ") kept for retry is older than the session index's lifetime and is dropped");
+                } else {
+                    try {
+                        done = apply.test(retry);
+                    } catch (RuntimeException err) {
+                        Caught.warn(err);
                     }
                 }
+            } finally {
+                // Put back whatever happened, an Error included, unless it was applied or expired.
+                if (!done) putBack(retry);
             }
         }
         if (tried < waiting) {
             // Once a poll: the rest wait for the next one, from where this stopped.
             log.accept("ssf-retry-budget: " + tried + " of " + waiting + " revocations kept for retry were tried"
                     + " this poll (at most " + BATCH + " or " + BUDGET_MS + " ms); the rest go next");
+        }
+    }
+
+    /** Sends a revocation not applied to the back; a newer one for the same event and subject, kept meanwhile, is merged with it. */
+    private void putBack(Retry retry) {
+        synchronized (retries) {
+            Retry newer = retries.get(retry.key());
+            if (newer == null) {
+                retries.put(retry.key(), retry);
+            } else {
+                retries.remove(retry.key());
+                retries.put(retry.key(), new Retry(newer.eventType(), newer.subject(), newer.jti(),
+                        Math.min(newer.since(), retry.since()), Math.max(newer.boundMs(), retry.boundMs())));
+            }
         }
     }
 

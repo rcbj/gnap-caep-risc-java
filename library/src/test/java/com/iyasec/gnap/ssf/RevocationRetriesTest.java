@@ -95,6 +95,21 @@ class RevocationRetriesTest {
     }
 
     @Test
+    void anErrorWhileApplyingARetryDoesNotLoseIt() {
+        RevocationRetries retries = new RevocationRetries(() -> 0L, line -> { });
+        retries.keep(retry(0, 0));
+        org.junit.jupiter.api.Assertions.assertThrows(StackOverflowError.class,
+                () -> retries.apply(Long.MAX_VALUE, one -> {
+                    throw new StackOverflowError("an Error, not an exception");
+                }));
+        assertEquals(1, retries.size(), "the entry is put back");
+        List<String> tried = new ArrayList<>();
+        retries.apply(Long.MAX_VALUE, one -> tried.add(one.subject().get("person")));
+        assertEquals(List.of("p-0"), tried);
+        assertEquals(0, retries.size());
+    }
+
+    @Test
     void aPollThatRunsOutOfBudgetSaysSoOnce() {
         List<String> logged = new ArrayList<>();
         RevocationRetries retries = new RevocationRetries(() -> 0L, logged::add);
