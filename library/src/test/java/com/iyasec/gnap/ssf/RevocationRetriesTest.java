@@ -95,6 +95,16 @@ class RevocationRetriesTest {
     }
 
     @Test
+    void anIatOfZeroOrLessIsNoIat() throws Exception {
+        Method iatBound = SignalsReceiver.class.getDeclaredMethod("iatBound", Object.class);
+        iatBound.setAccessible(true);
+        assertEquals(Long.MAX_VALUE, iatBound.invoke(null, 0L));
+        assertEquals(Long.MAX_VALUE, iatBound.invoke(null, -5L));
+        assertEquals(Long.MAX_VALUE, iatBound.invoke(null, "1700000000"));
+        assertEquals(10_999L, iatBound.invoke(null, 10L));
+    }
+
+    @Test
     void anErrorWhileApplyingARetryDoesNotLoseIt() {
         RevocationRetries retries = new RevocationRetries(() -> 0L, line -> { });
         retries.keep(retry(0, 0));

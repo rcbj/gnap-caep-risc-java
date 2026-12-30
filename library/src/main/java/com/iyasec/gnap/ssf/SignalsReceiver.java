@@ -596,7 +596,7 @@ public final class SignalsReceiver {
             } catch (RuntimeException err) {
                 Caught.warn(err);
                 failure = err;
-                found = new Found(List.of(), null, null);
+                found = Found.NONE;
             }
             List<String> sessions = found.ids;
             Event event = new Event(type, entry.getValue() == null ? Map.of() : entry.getValue(), subject, jti, sessions, ending && !sessions.isEmpty());
@@ -638,16 +638,17 @@ public final class SignalsReceiver {
     private RuntimeException endSessions(Found found, List<String> sessions, Event event) {
         RuntimeException failure = null;
         SessionIndex.Index index = this.index;
-        if (found.namespace != null) {
+        int unopened = 0;
+        for (String[] name : found.names) {
             try {
-                int unopened = index.unopened(found.namespace, found.value);
-                if (unopened > 0) {
-                    failure = new GnapError("cache", unopened + " session(s) are sealed under a key this process does not have");
-                }
+                unopened += index.unopened(name[0], name[1]);
             } catch (RuntimeException err) {
                 Caught.warn(err);
-                failure = err;
+                if (failure == null) failure = err;
             }
+        }
+        if (unopened > 0 && failure == null) {
+            failure = new GnapError("cache", unopened + " session(s) are sealed under a key this process does not have");
         }
         if (sessions.isEmpty()) return failure;
         try {
@@ -738,7 +739,8 @@ public final class SignalsReceiver {
 
     /** The end of the SET's {@code iat} second in milliseconds, or the largest value when it has none. */
     private static long iatBound(Object iat) {
-        if (!(iat instanceof Number seconds)) return Long.MAX_VALUE;
+        // An iat of 0 or less is no iat.
+        if (!(iat instanceof Number seconds) || seconds.longValue() <= 0) return Long.MAX_VALUE;
         try {
             return Math.addExact(Math.multiplyExact(Math.max(0, seconds.longValue()), 1000L), 999L);
         } catch (ArithmeticException overflow) {
@@ -810,24 +812,60 @@ public final class SignalsReceiver {
     }
 
     /** The sessions a lookup found, and the name it looked them up under. */
-    private record Found(List<String> ids, String namespace, String value) {}
+    /** The sessions a lookup found, and the names ({namespace, value}) it looked them up under. */
+    private record Found(List<String> ids, List<String[]> names) {
+        static final Found NONE = new Found(List.of(), List.of());
+
+        static Found under(List<String> ids, String namespace, String value) {
+            return new Found(ids, List.<String[]>of(new String[] {namespace, value}));
+        }
+    }
 
     private Found sessionsFor(String type, Map<String, String> subject) {
-        if (Events.VERIFICATION.equals(type) || Events.STREAM_UPDATED.equals(type)) return new Found(List.of(), null, null);
+        if (Events.VERIFICATION.equals(type) || Events.STREAM_UPDATED.equals(type)) return Found.NONE;
         // Only CAEP session-revoked is about one provider session. Any other
         // event is about the account: it ends every session of the person,
         // whatever session the subject also names.
         String idpSession = subject.get("idp_session");
         if (idpSession != null && Events.SESSION_REVOKED.equals(type)) {
-            return new Found(index.byIdpSession(idpSession), SessionIndex.SID, idpSession);
+            return Found.under(index.byIdpSession(idpSession), SessionIndex.SID, idpSession);
         }
-        if (subject.get("person") != null) return new Found(index.byPerson(subject.get("person")), SessionIndex.PERSON, subject.get("person"));
+        if (subject.get("person") != null) return Found.under(index.byPerson(subject.get("person")), SessionIndex.PERSON, subject.get("person"));
         if (subject.get("email") != null) {
             String email = subject.get("email").toLowerCase(java.util.Locale.ROOT);
-            return new Found(index.byEmail(email), SessionIndex.EMAIL, email);
+            return Found.under(index.byEmail(email), SessionIndex.EMAIL, email);
         }
-        if (idpSession != null) return new Found(index.byIdpSession(idpSession), SessionIndex.SID, idpSession);
-        return new Found(List.of(), null, null);
+        if (idpSession != null) return ownersOf(idpSession);
+        return Found.NONE;
+    }
+
+    /**
+     * An account-wide event whose subject names only a provider session:
+     * every session of the people who own that session's sessions, and the
+     * session's own sessions when no owner is found.
+     */
+    private Found ownersOf(String idpSession) {
+        List<String> bySid = index.byIdpSession(idpSession);
+        LinkedHashSet<String> ids = new LinkedHashSet<>(bySid);
+        List<String[]> names = new ArrayList<>();
+        names.add(new String[] {SessionIndex.SID, idpSession});
+        Set<String> owners = new LinkedHashSet<>();
+        for (String localId : bySid) {
+            SessionIndex.Tracked one = index.get(localId);
+            if (one == null) continue;
+            if (one.person != null && !one.person.isBlank()) {
+                if (owners.add("p\n" + one.person)) {
+                    names.add(new String[] {SessionIndex.PERSON, one.person});
+                    ids.addAll(index.byPerson(one.person));
+                }
+            } else if (one.email != null) {
+                if (owners.add("e\n" + one.email)) {
+                    names.add(new String[] {SessionIndex.EMAIL, one.email});
+                    ids.addAll(index.byEmail(one.email));
+                }
+            }
+        }
+        return new Found(new ArrayList<>(ids), names);
     }
 
     private Map<String, Object> discover() {

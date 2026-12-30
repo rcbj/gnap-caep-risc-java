@@ -801,6 +801,32 @@ class TokenCacheTest {
         assertNull(receiver.sessionIndex().get("W-2"));
     }
 
+    /**
+     * An account-wide event whose subject names only a provider session
+     * ends every session of the person who owns it.
+     */
+    @Test
+    void anAccountWideEventNamingOnlyASessionEndsEverySessionOfItsOwner() throws Exception {
+        SessionStore.Memory store = new SessionStore.Memory();
+        CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key(25)), "k1", key(26));
+        Set<String> ended = ConcurrentHashMap.newKeySet();
+        SignalsReceiver receiver = sharing(store, keys, ended);
+        receiver.endOn(List.of(Events.ACCOUNT_DISABLED, Events.CREDENTIAL_CHANGE));
+        receiver.track(new SessionIndex.Tracked("X-1", "ada", null, "sid-9", null));
+        receiver.track(new SessionIndex.Tracked("X-2", "ada", null, "sid-10", null));
+        receiver.track(new SessionIndex.Tracked("X-3", "bob", null, "sid-11", null));
+        try {
+            receiver.start();
+            Map<String, Object> sidOnly = Map.of("format", "complex", "session", Map.of("format", "opaque", "id", "sid-9"));
+            queueOnly("jti-sid-only", Events.CREDENTIAL_CHANGE, sidOnly);
+            receiver.pollOnce();
+        } finally {
+            receiver.stop();
+        }
+        assertEquals(Set.of("X-1", "X-2"), ended, "every session of the owner, and no one else's");
+        assertNotNull(receiver.sessionIndex().get("X-3"));
+    }
+
     @Test
     void anEventThatDoesNotEndASessionLeavesTheStoreAlone() throws Exception {
         SessionStore.Memory store = new SessionStore.Memory();
