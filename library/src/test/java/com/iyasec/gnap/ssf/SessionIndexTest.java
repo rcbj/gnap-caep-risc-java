@@ -310,11 +310,11 @@ class SessionIndexTest {
 
     /**
      * When the delete of a session whose lists could not be written again
-     * throws, the slot still holds this add's own value: its names are taken
-     * out with it, and the add fails so the caller ends the session.
+     * throws, the session stays in the slot, and so do its names: a
+     * revocation naming the person or the email still finds it and ends it.
      */
     @Test
-    void aFailedAddWhoseDeleteThrowsStillTakesItsOwnNamesOut() {
+    void aSessionLeftInTheSlotByAFailedAddIsStillFoundByItsNamesAndRevoked() {
         Hooked store = new Hooked();
         SessionIndex.Index index = new SessionIndex.Index(store, shared());
         String emailList = "email/" + CacheSeal.slot(shared(), SessionIndex.EMAIL, "ada@example.com");
@@ -325,16 +325,21 @@ class SessionIndexTest {
                 stored.set(true);
                 return true;
             }
-            return !stored.get() || key.equals(emailList) && next == null;
+            return !stored.get() || key.equals(emailList);
         };
         GnapError refused = assertThrows(GnapError.class,
                 () -> index.add(new SessionIndex.Tracked("s1", "ada", "ada@example.com", null, null)));
         assertEquals("cache", refused.code);
         store.beforeCas = (key, next) -> true;
-        assertNull(store.inner.get(emailList), "this add's own name is taken out");
-        index.remove("s1");
+        assertNotNull(index.get("s1"), "the session is left in the slot");
+        assertNotNull(store.inner.get(emailList), "its names are kept");
+        assertEquals(List.of("s1"), index.byEmail("ada@example.com"));
+        assertEquals(List.of("s1"), index.byPerson("ada"));
+        // A revocation naming the person ends what it finds.
+        for (String id : index.byPerson("ada")) index.remove(id);
         assertNull(index.get("s1"));
-        assertTrue(store.inner.keys("session/").isEmpty(), "ending the session removes it");
+        assertTrue(store.inner.keys("session/").isEmpty(), "the revoked session is gone");
+        assertTrue(index.byEmail("ada@example.com").isEmpty(), "and no name reaches it");
     }
 
     @Test

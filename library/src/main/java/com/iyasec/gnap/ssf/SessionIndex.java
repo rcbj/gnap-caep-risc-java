@@ -202,8 +202,8 @@ public final class SessionIndex {
                     // A lookup may have pruned the name since the first phase,
                     // so the session might not be listed: a session no
                     // revocation can find is not kept. It is deleted (unless
-                    // another writer replaced it meanwhile), the names this add
-                    // put in are taken out, and the caller may retry.
+                    // another writer replaced it meanwhile), and the caller
+                    // may retry.
                     Caught.warn(err);
                     boolean deleted = false;
                     try {
@@ -211,12 +211,13 @@ public final class SessionIndex {
                     } catch (RuntimeException failed) {
                         Caught.warn(failed);
                     }
-                    // The names go only with this add's own session: deleted,
-                    // gone, or still the value it wrote (which the caller
-                    // removes when it ends the session, as a throw tells it
-                    // to). If another writer's session stands in the slot
-                    // now, that session needs them, and they stay.
-                    if (deleted || slotHolds(slot, null) || slotHolds(slot, value)) rollBack(added, kept.localId);
+                    // The names go only when no session is left for them:
+                    // deleted, or the slot empty. A session still in the slot
+                    // (this add's own, its delete failed, or another writer's)
+                    // keeps them, so a revocation still finds it even if the
+                    // caller does not end it; a lookup prunes them once it is
+                    // gone.
+                    if (deleted || slotHolds(slot, null)) rollBack(added, kept.localId);
                     throw new GnapError("cache", "the session could not be tracked now; try again", err);
                 }
             }
