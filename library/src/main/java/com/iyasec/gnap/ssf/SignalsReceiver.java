@@ -43,6 +43,15 @@ import java.util.regex.Pattern;
  * while a session of theirs is tracked. {@link #start} is atomic: concurrent
  * callers start one stream and one poll loop. Configure it
  * ({@link #setAddSubjects}, {@link #usePep}, {@link #on}) before {@link #start}.
+ *
+ * <p>Failures: a poll that fails in any way reports the PEP's stream down and reaches
+ * every caller waiting on that poll as an error (a {@link GnapError}, the failure its
+ * cause); the poll loop logs it, backs off and polls again. Only a
+ * {@link VirtualMachineError} stops the loop: the receiver is marked stopped
+ * ({@link #isRunning} false), the PEP's stream reported down, and the error itself
+ * rethrown to the caller and every waiter. A handler, {@code onEndSessions}
+ * or {@code onUnauthorized} that throws is logged and the SET is still acknowledged;
+ * a {@link VirtualMachineError} from one fails the poll, and the SET is delivered again.
  */
 public final class SignalsReceiver {
     public static final String POLL = "urn:ietf:rfc:8936";
@@ -85,6 +94,8 @@ public final class SignalsReceiver {
     private final Map<String, Object> errs = new LinkedHashMap<>();
     private final Object gate = new Object();
     private CompletableFuture<Boolean> inflight;
+    /** The shortest wait after a failed poll. */
+    static final long MIN_BACKOFF_MS = 1_000;
     /** How long {@link #stop} waits for a poll in flight. */
     static final long STOP_WAIT_MS = 30_000;
     /** Orders a poll's report to the PEP against {@link #stop}'s. */
@@ -105,6 +116,9 @@ public final class SignalsReceiver {
         this.eventsRequested = new ArrayList<>(Events.DEFAULT_EVENTS_REQUESTED);
         this.endOn = List.copyOf(Events.DEFAULT_ENDING);
         this.description = null;
+        if (pollIntervalMs != null && pollIntervalMs <= 0) {
+            throw new GnapError("config", "pollIntervalMs must be a positive number of milliseconds, not " + pollIntervalMs);
+        }
         this.pollIntervalMs = pollIntervalMs == null ? 5000 : pollIntervalMs;
         this.maxEvents = 50;
         this.onEnd = onEnd;
@@ -198,7 +212,9 @@ public final class SignalsReceiver {
         on(Pep.POLICIES_CHANGED_EVENT, event -> {
             try {
                 pep.onPolicyEvent(EmbeddedPep.toJson(event.payload));
-            } catch (Exception err) {
+            } catch (VirtualMachineError err) {
+                throw err;
+            } catch (Throwable err) {
                 Caught.error(err);
             }
         });
@@ -323,7 +339,24 @@ public final class SignalsReceiver {
             Caught.error(err);
             future.completeExceptionally(err);
             throw err;
+        } catch (VirtualMachineError err) {
+            // The receiver stops first, the PEP hears the stream is down, and every waiter
+            // gets this error itself; only then is it logged.
+            halt();
+            future.completeExceptionally(err);
+            Caught.error(err);
+            throw err;
+        } catch (Throwable err) {
+            // Anything else a poll throws reaches every waiter as an error, and the stream is
+            // reported down.
+            notePep(EventStream.DOWN);
+            Caught.error(err);
+            GnapError wrapped = new GnapError("ssf", "the poll failed: " + err, err);
+            future.completeExceptionally(wrapped);
+            throw wrapped;
         } finally {
+            // However the poll ended, no waiter is left without an answer.
+            if (!future.isDone()) future.completeExceptionally(new GnapError("ssf", "the poll ended without a result"));
             synchronized (gate) {
                 if (inflight == future) inflight = null;
             }
@@ -356,16 +389,36 @@ public final class SignalsReceiver {
         if (status != 200 && status != 204) throw new GnapError("ssf", "verification answered " + status);
     }
 
+    /** Marks the receiver stopped and the PEP's stream down: the first step after a VirtualMachineError. */
+    private void halt() {
+        synchronized (pepGate) {
+            running = false;
+            notePep(EventStream.DOWN);
+        }
+    }
+
+    /** @return whether the receiver is started and its poll loop has not stopped */
+    public boolean isRunning() {
+        return running;
+    }
+
     private void loop() {
         if (!running) return;
         long delay = pollIntervalMs;
         try {
             if (pollOnce()) delay = 0;
-        } catch (Exception err) {
+        } catch (VirtualMachineError err) {
+            // The one kind the loop does not survive. halt() marks the receiver stopped and the
+            // PEP's stream down (pollOnce has done so already for an error from a poll); the
+            // error is rethrown, which ends this scheduled task, and nothing is scheduled again.
+            halt();
+            throw err;
+        } catch (Throwable err) {
             Caught.warn(err);
             // A 401 the application was told about: its new credential is tried at
             // the normal interval, not after the failure back-off.
-            delay = unauthorizedReported ? pollIntervalMs : Math.min(pollIntervalMs * 4, 60_000);
+            // The failure back-off is at least a second, whatever the interval.
+            delay = unauthorizedReported ? pollIntervalMs : Math.max(MIN_BACKOFF_MS, Math.min(pollIntervalMs * 4, 60_000));
         }
         unauthorizedReported = false;
         if (!running) return;
@@ -377,7 +430,12 @@ public final class SignalsReceiver {
                 pollThread = thread;
                 return thread;
             });
-            timer = scheduler.schedule(this::loop, delay, TimeUnit.MILLISECONDS);
+            try {
+                timer = scheduler.schedule(this::loop, delay, TimeUnit.MILLISECONDS);
+            } catch (java.util.concurrent.RejectedExecutionException err) {
+                // Only a scheduler stop() shut down: the loop has nothing left to do.
+                Caught.warn(err);
+            }
         }
     }
 
@@ -392,7 +450,15 @@ public final class SignalsReceiver {
         body.put("returnImmediately", true);
         if (!sentAck.isEmpty()) body.put("ack", sentAck);
         if (!sentErrs.isEmpty()) body.put("setErrs", sentErrs);
-        Reply reply = call("POST", url, body);
+        Reply reply;
+        try {
+            reply = call("POST", url, body);
+        } catch (Throwable err) {
+            // Not delivered: the acknowledgements and errors go with the next poll.
+            ack.addAll(0, sentAck);
+            errs.putAll(sentErrs);
+            throw err;
+        }
         if (reply.status == 401 && onUnauthorized != null) unauthorizedReported = true;
         if (reply.status != 200) {
             ack.addAll(0, sentAck);
@@ -457,7 +523,11 @@ public final class SignalsReceiver {
             if (ends) {
                 try {
                     onEnd.accept(sessions, event);
-                } catch (Exception err) {
+                } catch (VirtualMachineError err) {
+                    throw err;
+                } catch (Throwable err) {
+                    // The application's fault, not the SET's: it is logged and the SET is
+                    // still acknowledged. A VirtualMachineError fails the poll instead.
                     Caught.error(err);
                     event.ended = false;
                 }
@@ -478,8 +548,13 @@ public final class SignalsReceiver {
             if (handlers.get(entry.getKey()) != null) both.addAll(handlers.get(entry.getKey()));
             if (handlers.get("*") != null) both.addAll(handlers.get("*"));
             for (Consumer<Event> handler : both) {
-                try { handler.accept(event); } catch (Exception ignored) {
-                    Caught.error(ignored);
+                try {
+                    handler.accept(event);
+                } catch (VirtualMachineError err) {
+                    throw err;
+                } catch (Throwable err) {
+                    // As onEnd: logged, the SET still acknowledged, the next handler still called.
+                    Caught.error(err);
                 }
             }
         }
@@ -581,7 +656,9 @@ public final class SignalsReceiver {
             }
             try {
                 told.accept(new Unauthorized(answer.status, method, url, authorization));
-            } catch (Exception err) {
+            } catch (VirtualMachineError err) {
+                throw err;
+            } catch (Throwable err) {
                 Caught.warn(err);
             }
         }
