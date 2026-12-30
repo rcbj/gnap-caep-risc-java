@@ -516,28 +516,44 @@ class TokenCacheTest {
         assertNull(a.sessionIndex().get("A-2"));
     }
 
-    /**
-     * A SET that ends two sessions, where removing the first fails: the
-     * application hears of both before either is removed, the second is
-     * still removed, and the SET is answered with an error rather than
-     * acknowledged.
-     */
-    @Test
-    void aRemovalThatFailsPartWayLosesNoSessionAndFailsTheSetOnce() throws Exception {
-        SessionStore.Memory inner = new SessionStore.Memory();
-        java.util.concurrent.atomic.AtomicInteger deletesToFail = new java.util.concurrent.atomic.AtomicInteger();
-        SessionStore store = new SessionStore() {
+    /** A store whose session deletes throw while {@code failDeletes} is set. */
+    private static SessionStore failingDeletes(SessionStore.Memory inner, java.util.concurrent.atomic.AtomicInteger failDeletes) {
+        return new SessionStore() {
             @Override public String get(String key) { return inner.get(key); }
             @Override public void put(String key, String value) { inner.put(key, value); }
             @Override public void remove(String key) { inner.remove(key); }
             @Override public List<String> keys(String prefix) { return inner.keys(prefix); }
             @Override public boolean compareAndSet(String key, String expected, String next) {
-                if (key.startsWith("session/") && next == null && deletesToFail.getAndDecrement() > 0) {
+                if (key.startsWith("session/") && next == null && failDeletes.getAndDecrement() > 0) {
                     throw new IllegalStateException("the session store is down");
                 }
                 return inner.compareAndSet(key, expected, next);
             }
         };
+    }
+
+    private static boolean acknowledged(SignalsReceiver receiver, String jti) throws Exception {
+        Field ack = SignalsReceiver.class.getDeclaredField("ack");
+        ack.setAccessible(true);
+        return ((List<?>) ack.get(receiver)).contains(jti);
+    }
+
+    private static boolean refused(SignalsReceiver receiver, String jti) throws Exception {
+        Field errs = SignalsReceiver.class.getDeclaredField("errs");
+        errs.setAccessible(true);
+        return ((Map<?, ?>) errs.get(receiver)).containsKey(jti);
+    }
+
+    /**
+     * A SET that ends two sessions, where removing the first fails here:
+     * the application hears of both before either is removed, the second is
+     * still removed, and the SET is left neither acknowledged nor refused,
+     * so it comes again and the next delivery removes the first.
+     */
+    @Test
+    void aRemovalThatFailsHereLeavesTheSetForRedeliveryAndLosesNoSession() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger failDeletes = new java.util.concurrent.atomic.AtomicInteger();
+        SessionStore store = failingDeletes(new SessionStore.Memory(), failDeletes);
         CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key(12)), "k1", key(13));
         List<List<String>> told = new java.util.concurrent.CopyOnWriteArrayList<>();
         SignalsReceiver receiver = new SignalsReceiver(stub.base, (ids, event) -> told.add(List.copyOf(ids)), Map.of(), null, 60_000L);
@@ -548,18 +564,76 @@ class TokenCacheTest {
         receiver.track(new SessionIndex.Tracked("T-2", "ada", null, null, null));
         try {
             receiver.start();
-            deletesToFail.set(1);
+            failDeletes.set(1);
             queueOnly("jti-two", Events.ACCOUNT_DISABLED, issSub("ada"));
             receiver.pollOnce();
+            assertEquals(List.of(List.of("T-1", "T-2")), told, "both sessions are told before any removal");
+            assertNotNull(receiver.sessionIndex().get("T-1"), "the one whose removal failed is still tracked");
+            assertNull(receiver.sessionIndex().get("T-2"), "the next one was still removed");
+            assertFalse(acknowledged(receiver, "jti-two"));
+            assertFalse(refused(receiver, "jti-two"), "a failure here is not answered in setErrs");
+            receiver.pollOnce();
+            assertEquals(List.of(List.of("T-1", "T-2"), List.of("T-1")), told, "the redelivery ends the one left");
+            assertNull(receiver.sessionIndex().get("T-1"));
+            assertTrue(acknowledged(receiver, "jti-two"));
+            assertEquals(0, receiver.retriesPending());
         } finally {
             receiver.stop();
         }
-        assertEquals(List.of(List.of("T-1", "T-2")), told, "both sessions are told, once, before any removal");
-        assertNotNull(receiver.sessionIndex().get("T-1"), "the one whose removal failed is still tracked");
-        assertNull(receiver.sessionIndex().get("T-2"), "the next one was still removed");
-        java.lang.reflect.Field errs = SignalsReceiver.class.getDeclaredField("errs");
-        errs.setAccessible(true);
-        assertTrue(((Map<?, ?>) errs.get(receiver)).containsKey("jti-two"), "the SET is answered with an error");
+    }
+
+    /**
+     * Past the redelivery bound the SET is refused and its revocation kept
+     * for retry. The retry ends the sessions created by the SET's time (plus
+     * the skew), and spares one signed in after it.
+     */
+    @Test
+    void aSetPastTheRedeliveryBoundIsRetriedForTheSessionsItCovers() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger failDeletes = new java.util.concurrent.atomic.AtomicInteger();
+        SessionStore store = failingDeletes(new SessionStore.Memory(), failDeletes);
+        CacheKeyProvider keys = CacheKeyProvider.of(Map.of("k1", key(14)), "k1", key(15));
+        SessionIndex.Index index = new SessionIndex.Index(store, keys);
+        java.util.concurrent.atomic.AtomicLong ahead = new java.util.concurrent.atomic.AtomicLong();
+        java.util.function.LongSupplier later = () -> System.currentTimeMillis() + ahead.get();
+        java.lang.reflect.Method indexClock = SessionIndex.Index.class.getDeclaredMethod("clock", java.util.function.LongSupplier.class);
+        indexClock.setAccessible(true);
+        indexClock.invoke(index, later);
+        List<List<String>> told = new java.util.concurrent.CopyOnWriteArrayList<>();
+        SignalsReceiver receiver = new SignalsReceiver(stub.base, (ids, event) -> told.add(List.copyOf(ids)), Map.of(), null, 60_000L);
+        java.lang.reflect.Method receiverClock = SignalsReceiver.class.getDeclaredMethod("clock", java.util.function.LongSupplier.class);
+        receiverClock.setAccessible(true);
+        receiverClock.invoke(receiver, later);
+        receiver.setOnError(line -> { });
+        receiver.setAddSubjects(false);
+        receiver.useSessionIndex(index);
+        receiver.track(new SessionIndex.Tracked("R-1", "ada", null, null, null));
+        try {
+            receiver.start();
+            failDeletes.set(Integer.MAX_VALUE);
+            queueOnly("jti-late", Events.ACCOUNT_DISABLED, issSub("ada"));
+            receiver.pollOnce();
+            assertFalse(refused(receiver, "jti-late"));
+            assertEquals(0, receiver.retriesPending());
+
+            ahead.set(SignalsReceiver.MAX_REDELIVERY_AGE_MS + 60_000);
+            receiver.pollOnce();
+            assertTrue(refused(receiver, "jti-late"), "past the bound the SET is refused");
+            assertEquals(1, receiver.retriesPending(), "and its revocation is kept");
+            assertNotNull(index.get("R-1"));
+
+            // A sign-in well after the SET: not covered by it.
+            ahead.set(2 * 3_600_000L);
+            receiver.track(new SessionIndex.Tracked("R-2", "ada", null, null, null));
+            failDeletes.set(0);
+            told.clear();
+            receiver.pollOnce();
+            assertEquals(0, receiver.retriesPending(), "the retry is applied");
+            assertEquals(List.of(List.of("R-1")), told);
+            assertNull(index.get("R-1"), "the session the SET covers is ended");
+            assertNotNull(index.get("R-2"), "the later sign-in is spared");
+        } finally {
+            receiver.stop();
+        }
     }
 
     /**

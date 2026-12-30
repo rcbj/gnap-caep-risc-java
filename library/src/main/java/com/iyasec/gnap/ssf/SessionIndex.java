@@ -313,6 +313,21 @@ public final class SessionIndex {
         }
 
         /**
+         * When a session was created, epoch milliseconds; null when it is not
+         * here, cannot be opened, or carries no creation time.
+         */
+        Long createdAt(String localId) {
+            Entry found = read(localId);
+            return found == null || found.createdAt <= 0 ? null : found.createdAt;
+        }
+
+        /** How long an entry lives at most, in milliseconds; the default lifetime when the index has none. */
+        long absoluteLifetimeMs() {
+            long sec = lifetimes.absoluteSec > 0 ? lifetimes.absoluteSec : CacheLifetimes.DEFAULT_ABSOLUTE_SEC;
+            return sec * 1000;
+        }
+
+        /**
          * How many sessions listed under a name this process cannot open: an
          * entry sealed under a key it lacks, or the list itself sealed so
          * (counted as one). The receiver's ending pass leaves those to the

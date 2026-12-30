@@ -401,6 +401,7 @@ public final class SignalsReceiver {
     }
 
     private boolean pollNow() {
+        applyRetries();
         String url = String.valueOf(delivery(stream).get("endpoint_url"));
         List<String> sentAck = new ArrayList<>(ack);
         Map<String, Object> sentErrs = new LinkedHashMap<>(errs);
@@ -422,19 +423,56 @@ public final class SignalsReceiver {
         if (doc == null) doc = Map.of();
         Map<String, Object> sets = Json.map(doc.get("sets"));
         if (sets == null) sets = Map.of();
+        int progressed = 0;
         for (Map.Entry<String, Object> entry : sets.entrySet()) {
+            String jti = entry.getKey();
             try {
-                handle(entry.getKey(), String.valueOf(entry.getValue()));
-                ack.add(entry.getKey());
+                handle(jti, String.valueOf(entry.getValue()));
+                ack.add(jti);
+                progressed++;
+                forgetRedelivery(jti);
+            } catch (Redeliver later) {
+                // A failure here, not a fault of the SET: answering it in
+                // setErrs would make the transmitter drop it, and the
+                // revocation would be lost. It is left neither acknowledged
+                // nor refused, so it is delivered again, for at most
+                // MAX_REDELIVERY_AGE_MS from its first failure.
+                Caught.warn(later);
+                long first = firstFailed(jti);
+                if (clock.getAsLong() - first < MAX_REDELIVERY_AGE_MS) {
+                    report("ssf: SET " + jti + " could not be applied here and is left for redelivery");
+                    continue;
+                }
+                // Past the bound it is refused, so it stops coming back, and
+                // its revocation is kept and retried at the polls that
+                // follow. It reaches only sessions created by the earlier of
+                // the SET's iat and its first failure here, plus the skew.
+                for (RevocationRetries.Retry retry : later.unapplied) {
+                    retries.keep(new RevocationRetries.Retry(retry.eventType(), retry.subject(), jti, first,
+                            withSkew(Math.min(first, retry.boundMs()))));
+                }
+                report("ssf-redelivery-limit: SET " + jti + " could not be applied here for "
+                        + (MAX_REDELIVERY_AGE_MS / 60_000) + " minutes and is refused; its revocation is kept and"
+                        + " retried");
+                Map<String, Object> problem = new LinkedHashMap<>();
+                problem.put("err", "invalid_request");
+                problem.put("description", "the receiver could not apply this event");
+                errs.put(jti, problem);
+                progressed++;
+                forgetRedelivery(jti);
             } catch (Exception err) {
                 Caught.warn(err);
                 String code = err instanceof GnapError gnap && "signature".equals(gnap.code) ? "invalid_key" : "invalid_request";
                 Map<String, Object> problem = new LinkedHashMap<>();
                 problem.put("err", code);
                 problem.put("description", String.valueOf(err.getMessage()));
-                errs.put(entry.getKey(), problem);
+                errs.put(jti, problem);
+                progressed++;
             }
         }
+        // A batch left entirely for redelivery made no progress: polling again
+        // at once would fetch the same batch, so wait for the interval.
+        if (!sets.isEmpty() && progressed == 0) return false;
         return Boolean.TRUE.equals(doc.get("moreAvailable"));
     }
 
@@ -466,63 +504,40 @@ public final class SignalsReceiver {
         }
         Map<String, Object> events = Json.map(payload.get("events"));
         if (events == null || events.isEmpty()) throw new GnapError("validation", "the SET carries no events");
-        // Ending is one pass that goes on past what it cannot do, and fails
-        // the SET once at the end (answered in setErrs) with what was left.
-        List<String> unfinished = new ArrayList<>();
+        // Ending is one pass that goes on past what it cannot do here. An
+        // event whose sessions were not all ended (a store or key failure, or
+        // a session sealed under a key this process does not have) leaves
+        // the SET for redelivery once, at the end: see pollNow.
+        List<RevocationRetries.Retry> unapplied = new ArrayList<>();
         RuntimeException firstFailure = null;
+        long iatMs = iatBound(payload.get("iat"));
         for (Map.Entry<String, Object> entry : events.entrySet()) {
+            String type = entry.getKey();
             Object subjectRaw = payload.get("sub_id");
             if (subjectRaw == null && entry.getValue() instanceof Map<?, ?> body) subjectRaw = body.get("subject");
             Map<String, String> subject = Events.subjectOf(subjectRaw, String.valueOf(config.get("issuer")));
-            Found found = sessionsFor(entry.getKey(), subject);
-            List<String> sessions = found.ids;
-            if (endOn.contains(entry.getKey()) && found.namespace != null) {
-                try {
-                    int unopened = index.unopened(found.namespace, found.value);
-                    if (unopened > 0) unfinished.add(unopened + " session(s) sealed under a key this process does not have");
-                } catch (RuntimeException err) {
-                    Caught.warn(err);
-                    unfinished.add("a session list that could not be read");
-                    if (firstFailure == null) firstFailure = err;
-                }
+            boolean ending = endOn.contains(type);
+            RuntimeException failure = null;
+            Found found;
+            try {
+                found = sessionsFor(type, subject);
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+                failure = err;
+                found = new Found(List.of(), null, null);
             }
-            boolean ends = endOn.contains(entry.getKey()) && !sessions.isEmpty();
-            Event event = new Event(entry.getKey(), entry.getValue() == null ? Map.of() : entry.getValue(), subject, jti, sessions, ends);
-            if (ends) {
-                // onEndSessions hears of EVERY session before any is removed,
-                // so a removal that fails part-way cannot leave one ended in
-                // the index and unheard of by the application. A throw from it
-                // is logged and changes nothing else: the sessions are still
-                // removed, and the SET is still acknowledged.
-                try {
-                    onEnd.accept(sessions, event);
-                } catch (Exception err) {
-                    Caught.error(err);
-                    report("ssf: onEndSessions threw for " + entry.getKey() + " (SET " + jti + " is still acknowledged): " + err);
-                    event.ended = false;
-                }
-                {
-                    List<SessionIndex.Tracked> gone = new ArrayList<>();
-                    SessionIndex.Index index = this.index;
-                    synchronized (index) {
-                        for (String localId : sessions) {
-                            try {
-                                SessionIndex.Tracked one = index.get(localId);
-                                index.remove(localId);
-                                if (one != null) gone.add(one);
-                            } catch (RuntimeException err) {
-                                // The next one is still removed.
-                                Caught.warn(err);
-                                unfinished.add("a session that could not be removed");
-                                if (firstFailure == null) firstFailure = err;
-                            }
-                        }
-                    }
-                    for (SessionIndex.Tracked one : gone) subjectGone(one);
+            List<String> sessions = found.ids;
+            Event event = new Event(type, entry.getValue() == null ? Map.of() : entry.getValue(), subject, jti, sessions, ending && !sessions.isEmpty());
+            if (ending) {
+                RuntimeException ended = endSessions(found, sessions, event);
+                if (failure == null) failure = ended;
+                if (failure != null) {
+                    unapplied.add(new RevocationRetries.Retry(type, subject, jti, clock.getAsLong(), iatMs));
+                    if (firstFailure == null) firstFailure = failure;
                 }
             }
             List<Consumer<Event>> both = new ArrayList<>();
-            if (handlers.get(entry.getKey()) != null) both.addAll(handlers.get(entry.getKey()));
+            if (handlers.get(type) != null) both.addAll(handlers.get(type));
             if (handlers.get("*") != null) both.addAll(handlers.get("*"));
             for (Consumer<Event> handler : both) {
                 try { handler.accept(event); } catch (Exception ignored) {
@@ -530,8 +545,162 @@ public final class SignalsReceiver {
                 }
             }
         }
-        if (!unfinished.isEmpty()) {
-            throw new GnapError("cache", "the SET's sessions were not all ended here: " + String.join("; ", unfinished), firstFailure);
+        if (!unapplied.isEmpty()) throw new Redeliver(firstFailure, unapplied);
+    }
+
+    /**
+     * Ends {@code sessions} here: onEndSessions hears of every one before
+     * any is removed, so a removal that fails part-way cannot leave one
+     * ended in the index and unheard of by the application. A throw from
+     * onEndSessions is logged and changes nothing else: the sessions are
+     * still removed. Goes on past a session it cannot remove. Answers the
+     * first failure, or null when every session named under
+     * {@code found}'s name has been ended here; a session sealed under a
+     * key this process does not have counts as one not ended.
+     */
+    private RuntimeException endSessions(Found found, List<String> sessions, Event event) {
+        RuntimeException failure = null;
+        SessionIndex.Index index = this.index;
+        if (found.namespace != null) {
+            try {
+                int unopened = index.unopened(found.namespace, found.value);
+                if (unopened > 0) {
+                    failure = new GnapError("cache", unopened + " session(s) are sealed under a key this process does not have");
+                }
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+                failure = err;
+            }
+        }
+        if (sessions.isEmpty()) return failure;
+        try {
+            onEnd.accept(sessions, event);
+        } catch (Exception err) {
+            Caught.error(err);
+            report("ssf: onEndSessions threw for " + event.type + " (SET " + event.jti + " is still acknowledged): " + err);
+            event.ended = false;
+        }
+        List<SessionIndex.Tracked> gone = new ArrayList<>();
+        synchronized (index) {
+            for (String localId : sessions) {
+                try {
+                    SessionIndex.Tracked one = index.get(localId);
+                    index.remove(localId);
+                    if (one != null) gone.add(one);
+                } catch (RuntimeException err) {
+                    // The next one is still removed.
+                    Caught.warn(err);
+                    if (failure == null) failure = err;
+                }
+            }
+        }
+        for (SessionIndex.Tracked one : gone) subjectGone(one);
+        return failure;
+    }
+
+    /** How long a SET that cannot be applied here is left for redelivery, from its first failure, before it is refused. */
+    public static final long MAX_REDELIVERY_AGE_MS = 15 * 60_000L;
+    /** How far the transmitter's clock may be ahead of this one when a revocation is applied late. */
+    public static final long REVOCATION_SKEW_MS = 60_000L;
+    private static final int REDELIVERIES_REMEMBERED = 10_000;
+    /** jti to when it first failed here; bounded, oldest first. */
+    private final LinkedHashMap<String, Long> redeliveries = new LinkedHashMap<>();
+    private volatile java.util.function.LongSupplier clock = System::currentTimeMillis;
+    private final RevocationRetries retries = new RevocationRetries(() -> clock.getAsLong(), this::report);
+
+    /** For tests: the clock the redelivery bound and the retry list are measured with. */
+    void clock(java.util.function.LongSupplier clock) { this.clock = clock; }
+
+    /** How many revocations wait to be applied again. */
+    public int retriesPending() {
+        return retries.size();
+    }
+
+    /** When a SET first failed here, recorded now when it had not. */
+    private long firstFailed(String jti) {
+        long now = clock.getAsLong();
+        synchronized (redeliveries) {
+            Long first = redeliveries.putIfAbsent(jti, now);
+            while (redeliveries.size() > REDELIVERIES_REMEMBERED) {
+                redeliveries.remove(redeliveries.keySet().iterator().next());
+            }
+            return first == null ? now : first;
+        }
+    }
+
+    private void forgetRedelivery(String jti) {
+        synchronized (redeliveries) {
+            redeliveries.remove(jti);
+        }
+    }
+
+    /** The end of the SET's {@code iat} second in milliseconds, or the largest value when it has none. */
+    private static long iatBound(Object iat) {
+        if (!(iat instanceof Number seconds)) return Long.MAX_VALUE;
+        try {
+            return Math.addExact(Math.multiplyExact(Math.max(0, seconds.longValue()), 1000L), 999L);
+        } catch (ArithmeticException overflow) {
+            Caught.warn(overflow);
+            return Long.MAX_VALUE;
+        }
+    }
+
+    /** A time plus the allowed skew, clamped. */
+    private static long withSkew(long millis) {
+        try {
+            return Math.addExact(millis, REVOCATION_SKEW_MS);
+        } catch (ArithmeticException overflow) {
+            Caught.warn(overflow);
+            return Long.MAX_VALUE;
+        }
+    }
+
+    /**
+     * Applies one revocation kept for retry: it ends the sessions created at
+     * or before its bound (a session whose creation time is unknown counts
+     * as covered), and answers whether every session under its name was
+     * ended here.
+     */
+    private boolean applyRetry(RevocationRetries.Retry retry) {
+        Found found = sessionsFor(retry.eventType(), retry.subject());
+        SessionIndex.Index index = this.index;
+        List<String> covered = new ArrayList<>();
+        for (String localId : found.ids) {
+            Long created;
+            try {
+                created = index.createdAt(localId);
+            } catch (RuntimeException err) {
+                Caught.warn(err);
+                created = null;
+            }
+            if (created == null || created <= retry.boundMs()) covered.add(localId);
+        }
+        Event event = new Event(retry.eventType(), Map.of(), retry.subject(), retry.jti(), covered, !covered.isEmpty());
+        RuntimeException failure = endSessions(found, covered, event);
+        if (failure != null) {
+            Caught.warn(failure);
+            return false;
+        }
+        report("ssf: a revocation (" + retry.eventType() + ") kept for retry is applied");
+        return true;
+    }
+
+    private void applyRetries() {
+        try {
+            retries.apply(index.absoluteLifetimeMs(), this::applyRetry);
+        } catch (RuntimeException err) {
+            Caught.warn(err);
+        }
+    }
+
+    /** A verified SET that could not be applied here yet: neither acknowledged nor refused. */
+    static final class Redeliver extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+        final transient List<RevocationRetries.Retry> unapplied;
+
+        Redeliver(Throwable cause, List<RevocationRetries.Retry> unapplied) {
+            super("left for redelivery", cause);
+            this.unapplied = unapplied;
         }
     }
 
